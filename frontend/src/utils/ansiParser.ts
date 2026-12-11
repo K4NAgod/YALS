@@ -19,8 +19,13 @@ interface ParsedSegment {
 
 // The ESC (\x1b) control character is intrinsic to ANSI escape sequences, so the
 // no-control-regex rule does not apply here.
+// SGR (color/style) sequences: ESC [ params m
 // eslint-disable-next-line no-control-regex
-const ANSI_REGEX = /\x1b\[([0-9;]*?)m/g;
+const ANSI_REGEX = /\x1b\[([0-9;]*)m/g;
+// Every other escape sequence (cursor movement, erase line, OSC titles, ...)
+// has no meaning in a static transcript and would otherwise render as garbage.
+// eslint-disable-next-line no-control-regex
+const NON_SGR_REGEX = /\x1b\[[0-9;?]*[A-Za-ln-z@`]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]|\x1b[=>78]/g;
 
 const ANSI_CODES: Record<number, (style: AnsiStyle) => void> = {
   0: (style) => {
@@ -78,10 +83,25 @@ const ANSI_CODES: Record<number, (style: AnsiStyle) => void> = {
   107: (style) => { style.background = 'bright-white'; },
 };
 
-export function parseAnsiText(text: string): ParsedSegment[] {
+// Codes that reset a single attribute.
+const RESET_CODES: Record<number, (style: AnsiStyle) => void> = {
+  22: (style) => { style.bold = false; style.dim = false; },
+  23: (style) => { style.italic = false; },
+  24: (style) => { style.underline = false; },
+  39: (style) => { style.foreground = undefined; },
+  49: (style) => { style.background = undefined; },
+};
+
+export function parseAnsiText(input: string): ParsedSegment[] {
+  // Fast path: plain output (the common case) needs no parsing at all.
+  if (!input.includes('\x1b')) {
+    return input ? [{ text: input, style: {} }] : [];
+  }
+  const text = input.replace(NON_SGR_REGEX, '');
   const segments: ParsedSegment[] = [];
   let lastIndex = 0;
   const currentStyle: AnsiStyle = {};
+  ANSI_REGEX.lastIndex = 0;
 
   let match;
   while ((match = ANSI_REGEX.exec(text)) !== null) {
@@ -94,10 +114,21 @@ export function parseAnsiText(text: string): ParsedSegment[] {
     }
 
     // Parse the ANSI code
-    const codes = match[1].split(';').map(c => parseInt(c, 10)).filter(c => !isNaN(c));
-    for (const code of codes) {
+    // An empty parameter list ("ESC[m") means reset.
+    const codes = match[1] === '' ? [0] : match[1].split(';').map((c) => (c === '' ? 0 : parseInt(c, 10)));
+    for (let i = 0; i < codes.length; i += 1) {
+      const code = codes[i];
+      if (code === 38 || code === 48) {
+        // Extended colors: 38;5;n (256-color) or 38;2;r;g;b (truecolor). They
+        // are not mapped to the palette; skip their parameters so they are not
+        // misread as unrelated codes.
+        i += codes[i + 1] === 5 ? 2 : codes[i + 1] === 2 ? 4 : 0;
+        continue;
+      }
       if (code in ANSI_CODES) {
         ANSI_CODES[code](currentStyle);
+      } else if (code in RESET_CODES) {
+        RESET_CODES[code](currentStyle);
       }
     }
 

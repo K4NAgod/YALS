@@ -171,22 +171,31 @@ write_config() {
   mkdir -p "$SERVER_DIR"
 
   if [ -f "$CONFIG_FILE" ]; then
-    cp "$CONFIG_FILE" "$CONFIG_FILE.bak"
+    cp -p "$CONFIG_FILE" "$CONFIG_FILE.bak"
+    chmod 600 "$CONFIG_FILE.bak"
     echo "[INFO] 旧配置已备份为 $CONFIG_FILE.bak"
   fi
 
-  cat > "$CONFIG_FILE" <<EOF
+  # 转义 YAML 双引号字符串中的 \ 与 "
+  local escaped_password="${SERVER_PASSWORD//\\/\\\\}"
+  escaped_password="${escaped_password//\"/\\\"}"
+
+  ( umask 077 && cat > "$CONFIG_FILE" <<EOF
 # YALS Server Configuration
 
 server:
   host: "$SERVER_HOST"
   port: $SERVER_PORT
-  password: "$SERVER_PASSWORD"
+  password: "$escaped_password"
+  # 仅当服务位于可信反向代理之后时才开启，否则客户端可伪造 X-Forwarded-For
+  trust_proxy_headers: false
   log_level: "info"
 
 database:
   path: "$SERVER_DIR/data/yals.db"
 EOF
+  )
+  chmod 600 "$CONFIG_FILE"
 
   echo "[INFO] 配置文件已生成: $CONFIG_FILE"
 }
@@ -203,6 +212,8 @@ ExecStart=$SERVER_BIN -c $CONFIG_FILE -w $WEB_DIR
 Restart=always
 RestartSec=5s
 User=root
+NoNewPrivileges=true
+PrivateTmp=true
 LimitNOFILE=65535
 
 [Install]

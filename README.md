@@ -186,7 +186,7 @@ database:
 | Key | Meaning |
 |---|---|
 | `server.host` / `server.port` | Bind address and unified HTTPS/gRPC port |
-| `server.password` | Password for the `/control` panel |
+| `server.password` | Password for the `/control` panel (empty disables the panel; use 12+ characters) |
 | `server.trust_proxy_headers` | When `true`, derive client IP from `X-Real-IP` / `X-Forwarded-For` (only enable behind a trusted reverse proxy) |
 | `database.path` | SQLite file path |
 
@@ -229,6 +229,9 @@ Agents are defined in the control panel, not in a local file.
    ```bash
    ./yals_agent -s <server-host> -p <port> -u <uuid> -t <token>
    ```
+   To keep the token out of the process list, pass it via the environment
+   instead: `YALS_AGENT_TOKEN=<token> ./yals_agent -s ... -p ... -u ...`
+   (the installer stores it in a root-only `/etc/yals/agent.env`).
 
 | Flag | Default | Description |
 |---|---|---|
@@ -394,6 +397,7 @@ Control panel (require `Authorization: Bearer <token>` from `/api/control/login`
 |---|---|---|
 | POST | `/api/control/login` | Log in with the server password → bearer token |
 | GET | `/api/control/session` | Validate the current token |
+| POST | `/api/control/logout` | Revoke the current token |
 | GET / POST | `/api/control/agents` | List / create agents |
 | PUT / DELETE | `/api/control/agents/{uuid}` | Update / delete an agent |
 | GET / PUT | `/api/control/runtime` | Get / set runtime settings (rate limit, gRPC keepalive) |
@@ -446,6 +450,14 @@ server hot-reloads it and pushes the new config to all online agents.
 - **Tokens & secrets:** control sessions and agent tokens are generated with a
   CSPRNG; the control password and agent/gRPC tokens are compared in constant
   time.
+- **Login throttling:** 5 failed logins from one IP within 15 minutes lock that
+  IP out for 15 minutes (`429` + `Retry-After`).
+- **HTTP hardening:** request bodies are size-limited, and responses carry a
+  strict Content-Security-Policy, `X-Frame-Options: DENY`, `nosniff` and a
+  same-origin referrer policy.
+- **Command execution:** targets may not contain whitespace or control
+  characters; each command runs in its own process group with a 30-minute
+  runtime cap and a 1 MiB output cap, and stopping it kills the whole tree.
 - **Rate limiting:** `/api/exec` is rate‑limited per real client IP. Only enable
   `trust_proxy_headers` behind a reverse proxy you control.
 - **Public surface:** the looking glass and the status/probes pages are

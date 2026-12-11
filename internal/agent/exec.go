@@ -1,9 +1,9 @@
 package agent
 
 import (
-	"bufio"
+	"bytes"
+	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -24,20 +24,6 @@ import (
 	"golang.org/x/text/encoding/unicode"
 	"golang.org/x/text/transform"
 )
-
-// convertCommandsToProto converts config commands to proto format
-func (c *Client) convertCommandsToProto() []proto.CommandInfo {
-	commands := c.config.GetAvailableCommands()
-	protoCommands := make([]proto.CommandInfo, len(commands))
-	for i, cmd := range commands {
-		protoCommands[i] = proto.CommandInfo{
-			Name:         cmd.Name,
-			IgnoreTarget: cmd.IgnoreTarget,
-			MaximumQueue: cmd.MaximumQueue,
-		}
-	}
-	return protoCommands
-}
 
 // executeCommandGRPC executes a command and streams the output via gRPC
 func (c *Client) executeCommandGRPC(stream proto.AgentService_StreamCommandsClient, msg *proto.CommandMessage) {
@@ -73,10 +59,10 @@ func (c *Client) executeCommandGRPC(stream proto.AgentService_StreamCommandsClie
 		return
 	}
 
-	c.storeActiveCommand(req.CommandID, cmd, fullCommand, req.CommandName)
+	active := c.storeActiveCommand(req.CommandID, cmd, fullCommand, req.CommandName)
 	defer c.removeActiveCommand(req.CommandID)
 
-	if err := c.runCommandWithStreamingGRPC(stream, req.CommandID, cmd); err != nil {
+	if err := c.runCommandWithStreamingGRPC(stream, req.CommandID, cmd, active); err != nil {
 		c.sendErrorGRPC(stream, req.CommandID, err.Error())
 		return
 	}
@@ -224,15 +210,14 @@ func (c *Client) resolveTargetIfNeeded(target, ipVersion string) string {
 // preparePluginCommand prepares a plugin-based command for execution
 func (c *Client) preparePluginCommand(cmdConfig config.CommandTemplate, resolvedTarget string) (string, *exec.Cmd, error) {
 	fullCommand := fmt.Sprintf("plugin:%s %s", cmdConfig.UsePlugin, resolvedTarget)
-	cmd := exec.Command("echo", "plugin_placeholder")
-	return fullCommand, cmd, nil
+	return fullCommand, nil, nil
 }
 
 // createCommand creates an exec.Cmd based on command complexity
 func (c *Client) createCommand(fullCommand string) *exec.Cmd {
 	for _, op := range shellOperators {
 		if strings.Contains(fullCommand, op) {
-			return exec.Command("/bin/bash", "-c", fullCommand)
+			return shellCommand(fullCommand)
 		}
 	}
 
@@ -244,14 +229,16 @@ func (c *Client) createCommand(fullCommand string) *exec.Cmd {
 }
 
 // storeActiveCommand stores a command for potential stopping
-func (c *Client) storeActiveCommand(commandID string, cmd *exec.Cmd, fullCommand string, commandName string) {
-	c.commandsLock.Lock()
-	defer c.commandsLock.Unlock()
-	c.activeCommands[commandID] = &ActiveCommand{
+func (c *Client) storeActiveCommand(commandID string, cmd *exec.Cmd, fullCommand string, commandName string) *ActiveCommand {
+	active := &ActiveCommand{
 		Cmd:         cmd,
 		FullCommand: fullCommand,
 		CommandName: commandName,
 	}
+	c.commandsLock.Lock()
+	defer c.commandsLock.Unlock()
+	c.activeCommands[commandID] = active
+	return active
 }
 
 // removeActiveCommand removes a command from active commands
@@ -261,128 +248,173 @@ func (c *Client) removeActiveCommand(commandID string) {
 	delete(c.activeCommands, commandID)
 }
 
-// runCommandWithStreamingGRPC executes a command and streams its output via gRPC
-func (c *Client) runCommandWithStreamingGRPC(stream proto.AgentService_StreamCommandsClient, commandID string, cmd *exec.Cmd) error {
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("failed to get stdout pipe: %w", err)
+// Streaming limits for shell commands.
+const (
+	// outputFlushInterval coalesces output into periodic snapshots instead of
+	// one message per line, which bounds the message rate for chatty commands.
+	outputFlushInterval = 150 * time.Millisecond
+	// maxCommandOutput caps the output kept (and streamed) per command; a
+	// command that exceeds it is terminated.
+	maxCommandOutput = 1 << 20
+	// maxCommandRuntime is a safety net for commands that never exit on their
+	// own (e.g. "ping" without a count) when no stop ever arrives.
+	maxCommandRuntime = 30 * time.Minute
+)
+
+// outputBuffer collects a command's combined stdout/stderr in arrival order and
+// converts each complete line to UTF-8 once. It is the command's Stdout and
+// Stderr writer, so exec's own copy goroutines feed it and cmd.Wait only
+// returns after all output has been written.
+type outputBuffer struct {
+	mu        sync.Mutex
+	text      strings.Builder // converted, complete lines (each ends in '\n')
+	pending   []byte          // bytes of the current, incomplete line
+	size      int
+	limit     int
+	truncated bool
+	version   uint64
+	overflow  func()
+}
+
+func (b *outputBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	b.mu.Lock()
+	if b.truncated {
+		b.mu.Unlock()
+		return n, nil // discard; the command is being terminated
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return fmt.Errorf("failed to get stderr pipe: %w", err)
+	overflowed := false
+	if b.size+len(p) > b.limit {
+		p = p[:b.limit-b.size]
+		b.truncated = true
+		overflowed = true
 	}
+	b.size += len(p)
+	b.pending = append(b.pending, p...)
+	for {
+		i := bytes.IndexByte(b.pending, '\n')
+		if i < 0 {
+			break
+		}
+		line := strings.TrimSuffix(string(b.pending[:i]), "\r")
+		b.text.WriteString(convertToUTF8(line))
+		b.text.WriteByte('\n')
+		b.pending = b.pending[i+1:]
+	}
+	if len(b.pending) == 0 {
+		b.pending = nil // release the consumed backing array
+	}
+	b.version++
+	b.mu.Unlock()
+
+	if overflowed && b.overflow != nil {
+		b.overflow()
+	}
+	return n, nil
+}
+
+// snapshot returns all output so far (without a trailing newline) and a version
+// that changes whenever new output arrives.
+func (b *outputBuffer) snapshot() (string, uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := b.text.String()
+	if len(b.pending) > 0 {
+		out += convertToUTF8(strings.TrimSuffix(string(b.pending), "\r"))
+	}
+	return strings.TrimSuffix(out, "\n"), b.version
+}
+
+func (b *outputBuffer) isTruncated() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.truncated
+}
+
+// runCommandWithStreamingGRPC executes a command and streams its output via
+// gRPC as periodic full-output snapshots (the server turns them into
+// incremental updates for the browser).
+func (c *Client) runCommandWithStreamingGRPC(stream proto.AgentService_StreamCommandsClient, commandID string, cmd *exec.Cmd, active *ActiveCommand) error {
+	buf := &outputBuffer{limit: maxCommandOutput, overflow: func() { killProcessTree(cmd) }}
+	cmd.Stdout = buf
+	cmd.Stderr = buf
+	// If a background child keeps the output pipes open after the command
+	// itself exits, stop waiting for it after a short grace period.
+	cmd.WaitDelay = 2 * time.Second
+	configureProcess(cmd)
 
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("failed to start command: %w", err)
 	}
 
-	var stdoutLines []string
-	var stderrLines []string
-	var stdoutMutex, stderrMutex sync.Mutex
+	waitErr := make(chan error, 1)
+	go func() { waitErr <- cmd.Wait() }()
 
-	done := make(chan error, 1)
-	outputDone := make(chan bool, 2)
-	outputUpdate := make(chan bool, 100)
+	ticker := time.NewTicker(outputFlushInterval)
+	defer ticker.Stop()
+	deadline := time.NewTimer(maxCommandRuntime)
+	defer deadline.Stop()
 
-	go c.accumulateOutputWithNotify(stdout, &stdoutLines, &stdoutMutex, outputDone, outputUpdate)
-	go c.accumulateOutputWithNotify(stderr, &stderrLines, &stderrMutex, outputDone, outputUpdate)
+	var sentVersion uint64
+	timedOut := false
+	var cmdErr error
 
-	go func() {
-		for range outputUpdate {
-			stdoutMutex.Lock()
-			stderrMutex.Lock()
-
-			var allLines []string
-			allLines = append(allLines, stdoutLines...)
-			allLines = append(allLines, stderrLines...)
-
-			if len(allLines) > 0 {
-				output := strings.Join(allLines, "\n")
-				c.sendOutputGRPC(stream, commandID, output, false)
+loop:
+	for {
+		select {
+		case cmdErr = <-waitErr:
+			break loop
+		case <-deadline.C:
+			timedOut = true
+			killProcessTree(cmd)
+		case <-ticker.C:
+			out, version := buf.snapshot()
+			if version == sentVersion || out == "" {
+				continue
 			}
-
-			stderrMutex.Unlock()
-			stdoutMutex.Unlock()
+			sentVersion = version
+			if err := c.streamSend(stream, &proto.CommandMessage{Type: "command_output", CommandID: commandID, Output: out}); err != nil {
+				// Nobody can receive the output any more; don't leave the
+				// command running unattended.
+				logger.Warnf("Stream lost while running %s; terminating it", commandID)
+				killProcessTree(cmd)
+			}
 		}
-	}()
+	}
+	// Reap anything the command left running in its process group.
+	killProcessTree(cmd)
 
-	go func() {
-		err := cmd.Wait()
-		done <- err
-		time.Sleep(200 * time.Millisecond)
-		stdout.Close()
-		stderr.Close()
-	}()
-
-	cmdErr := <-done
-	<-outputDone
-	<-outputDone
-	close(outputUpdate)
-
-	stdoutMutex.Lock()
-	stderrMutex.Lock()
-	var allLines []string
-	allLines = append(allLines, stdoutLines...)
-	allLines = append(allLines, stderrLines...)
-	stderrMutex.Unlock()
-	stdoutMutex.Unlock()
-
-	if len(allLines) > 0 {
-		finalOutput := strings.Join(allLines, "\n")
-		if cmdErr != nil {
-			finalOutput += fmt.Sprintf("\nCommand failed: %v", cmdErr)
-		}
-		c.sendOutputGRPC(stream, commandID, finalOutput, cmdErr != nil)
-	} else if cmdErr != nil {
-		c.sendOutputGRPC(stream, commandID, fmt.Sprintf("Command failed: %v", cmdErr), true)
+	if active.stopped.Load() {
+		return nil // the server already finished this command for the client
 	}
 
-	time.Sleep(100 * time.Millisecond)
+	out, _ := buf.snapshot()
+	var status string
+	switch {
+	case buf.isTruncated():
+		status = fmt.Sprintf("[Output exceeded %d KiB; command terminated]", maxCommandOutput>>10)
+	case timedOut:
+		status = fmt.Sprintf("[Command exceeded the maximum run time of %s and was terminated]", maxCommandRuntime)
+	case cmdErr != nil:
+		var exitErr *exec.ExitError
+		if errors.As(cmdErr, &exitErr) && exitErr.ExitCode() >= 0 {
+			status = fmt.Sprintf("Command exited with code %d", exitErr.ExitCode())
+		} else {
+			status = fmt.Sprintf("Command failed: %v", cmdErr)
+		}
+	}
 
+	failed := status != ""
+	if failed {
+		if out != "" {
+			out += "\n"
+		}
+		out += status
+	}
+	if out != "" {
+		c.sendOutputGRPC(stream, commandID, out, failed)
+	}
 	return nil
-}
-
-// accumulateOutputWithNotify reads from a pipe, accumulates output lines, and notifies on updates
-func (c *Client) accumulateOutputWithNotify(pipe interface{ Read([]byte) (int, error) }, lines *[]string, mutex *sync.Mutex, done chan<- bool, notify chan<- bool) {
-	defer func() { done <- true }()
-
-	scanner := bufio.NewScanner(pipe)
-	for scanner.Scan() {
-		line := scanner.Text()
-		line = convertToUTF8(line)
-		mutex.Lock()
-		*lines = append(*lines, line)
-		mutex.Unlock()
-
-		select {
-		case notify <- true:
-		default:
-		}
-	}
-
-	if err := scanner.Err(); err != nil && !isClosedPipeError(err) {
-		errorLine := fmt.Sprintf("Error reading output: %v", err)
-		errorLine = convertToUTF8(errorLine)
-		mutex.Lock()
-		*lines = append(*lines, errorLine)
-		mutex.Unlock()
-
-		select {
-		case notify <- true:
-		default:
-		}
-	}
-}
-
-// isComplexCommand checks if a command needs shell execution
-func (c *Client) isComplexCommand(fullCommand string) bool {
-	complexOperators := shellOperators[:3]
-	for _, op := range complexOperators {
-		if strings.Contains(fullCommand, op) {
-			return true
-		}
-	}
-	return false
 }
 
 // streamSend serializes all writes to the gRPC stream. command output, metrics
@@ -438,36 +470,22 @@ func (c *Client) stopCommand(commandID string) {
 	activeCmd, exists := c.activeCommands[commandID]
 	c.commandsLock.RUnlock()
 
+	if exists && activeCmd != nil {
+		activeCmd.stopped.Store(true)
+	}
+
 	if plugin.StopPluginCommand(commandID) {
 		logger.Infof("Stopping plugin command: %s", commandID)
-		c.removeActiveCommand(commandID)
 		return
 	}
 
 	if !exists || activeCmd == nil || activeCmd.Cmd == nil {
-		logger.Warnf("No active command found to stop: %s", commandID)
+		logger.Debugf("No active command found to stop: %s", commandID)
 		return
 	}
 
 	logger.Infof("Stopping command: %s", commandID)
-	if activeCmd.Cmd.Process != nil {
-		if err := activeCmd.Cmd.Process.Kill(); err != nil {
-			logger.Warnf("Failed to kill command %s: %v", commandID, err)
-		}
-	}
-	c.removeActiveCommand(commandID)
-}
-
-// isClosedPipeError checks if an error is related to closed pipe/file
-func isClosedPipeError(err error) bool {
-	if err == nil {
-		return false
-	}
-	errStr := err.Error()
-	return strings.Contains(errStr, "file already closed") ||
-		strings.Contains(errStr, "broken pipe") ||
-		strings.Contains(errStr, "use of closed file") ||
-		err == os.ErrClosed
+	killProcessTree(activeCmd.Cmd)
 }
 
 // convertToUTF8 converts the input string from any encoding to UTF-8
@@ -560,8 +578,9 @@ func (c *Client) executePluginCommandGRPC(stream proto.AgentService_StreamComman
 	pluginName := strings.TrimPrefix(parts[0], "plugin:")
 	resolvedTarget := parts[1]
 
-	dummyCmd := exec.Command("echo", "plugin_execution")
-	c.storeActiveCommand(req.CommandID, dummyCmd, fullCommand, req.CommandName)
+	// Plugins manage their own processes; the entry only tracks concurrency and
+	// the stopped flag.
+	c.storeActiveCommand(req.CommandID, nil, fullCommand, req.CommandName)
 	defer c.removeActiveCommand(req.CommandID)
 
 	// Completion is sent once by the caller (executeCommandGRPC's deferred

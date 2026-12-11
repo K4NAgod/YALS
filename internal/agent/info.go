@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -23,13 +22,14 @@ const (
 	StatusConnected
 )
 
-// Agent represents a connected agent
+// Agent represents a registered agent and, when online, its live stream.
+//
+// Lock order: Manager.agentsLock → Agent.sendMu → Agent.statusLock.
 type Agent struct {
 	UUID              string
 	Name              string
 	Group             string
 	Details           config.AgentDetails
-	stream            proto.AgentService_StreamCommandsServer
 	status            Status
 	lastCheck         time.Time
 	lastConnected     time.Time
@@ -39,11 +39,18 @@ type Agent struct {
 	commandsLock      sync.RWMutex
 	runningCommands   map[string]int
 	runningLock       sync.Mutex
-	sendMu            sync.Mutex
+
+	// sendMu guards stream and streamDone and serializes server→agent writes
+	// (command dispatch, reload, disconnect and probe-config push are issued
+	// from different goroutines, and a gRPC stream is not safe for concurrent
+	// Send). streamDone is closed when the current stream detaches, which lets
+	// commands relayed over it fail fast instead of waiting forever.
+	sendMu     sync.Mutex
+	stream     proto.AgentService_StreamCommandsServer
+	streamDone chan struct{}
 }
 
-// sendLocked serializes server→agent stream writes (command dispatch, reload,
-// disconnect and probe-config push can be issued from different goroutines).
+// sendLocked writes msg on the agent's current stream.
 func (a *Agent) sendLocked(msg *proto.CommandMessage) error {
 	a.sendMu.Lock()
 	defer a.sendMu.Unlock()
@@ -51,6 +58,82 @@ func (a *Agent) sendLocked(msg *proto.CommandMessage) error {
 		return fmt.Errorf("agent stream unavailable")
 	}
 	return a.stream.Send(msg)
+}
+
+// attachStream makes stream the agent's live stream. A previous stream (the
+// agent reconnected before the old one was torn down) is detached first, so
+// commands still waiting on it are released.
+func (a *Agent) attachStream(stream proto.AgentService_StreamCommandsServer) {
+	a.sendMu.Lock()
+	if a.streamDone != nil {
+		close(a.streamDone)
+	}
+	a.stream = stream
+	a.streamDone = make(chan struct{})
+	a.sendMu.Unlock()
+
+	now := time.Now()
+	a.statusLock.Lock()
+	a.status = StatusConnected
+	a.lastConnected = now
+	a.lastCheck = now
+	a.statusLock.Unlock()
+}
+
+// detachStream marks the agent offline if stream is still its current stream.
+// A reload or quick reconnect can attach a newer stream before the old
+// connection's cleanup runs; that newer stream must be left alone.
+func (a *Agent) detachStream(stream proto.AgentService_StreamCommandsServer) {
+	a.sendMu.Lock()
+	if a.stream != stream {
+		a.sendMu.Unlock()
+		return
+	}
+	a.stream = nil
+	if a.streamDone != nil {
+		close(a.streamDone)
+		a.streamDone = nil
+	}
+	a.sendMu.Unlock()
+
+	a.statusLock.Lock()
+	a.status = StatusDisconnected
+	a.lastConnected = time.Now()
+	a.statusLock.Unlock()
+}
+
+// streamDoneChan returns the channel closed when the current stream detaches,
+// or nil when the agent has no stream.
+func (a *Agent) streamDoneChan() <-chan struct{} {
+	a.sendMu.Lock()
+	defer a.sendMu.Unlock()
+	if a.streamDone == nil {
+		return nil
+	}
+	return a.streamDone
+}
+
+// commandConfig returns the agent's configuration for one command.
+func (a *Agent) commandConfig(name string) (config.CommandInfo, bool) {
+	a.commandsLock.RLock()
+	defer a.commandsLock.RUnlock()
+	for _, cmd := range a.availableCommands {
+		if cmd.Name == name {
+			return cmd, true
+		}
+	}
+	return config.CommandInfo{}, false
+}
+
+// EffectiveIgnoreTarget reports whether cmd runs without a target. A plugin can
+// force ignore_target regardless of the command's own flag.
+func EffectiveIgnoreTarget(cmd config.CommandInfo) bool {
+	if cmd.UsePlugin != "" {
+		if hasOverride, pluginIgnore := plugin.GetPluginIgnoreTarget(cmd.UsePlugin); hasOverride {
+			return pluginIgnore
+		}
+	}
+	return cmd.IgnoreTarget
 }
 
 // AgentRegistration contains server-side metadata used when attaching a live stream.
@@ -62,19 +145,12 @@ type AgentRegistration struct {
 	Commands []config.CommandInfo
 }
 
-// CommandOutput represents command output from an agent
-type CommandOutput struct {
-	Output     string
-	IsError    bool
-	IsComplete bool
-}
-
 // Manager manages multiple agents
 type Manager struct {
 	agents             map[string]*Agent
 	agentsByUUID       map[string]*Agent
 	agentsLock         sync.RWMutex
-	outputHandlers     map[string]chan CommandOutput
+	outputHandlers     map[string]*commandSink
 	outputHandlersLock sync.RWMutex
 
 	// Monitoring report sinks, wired by the HTTP handler to the store.
@@ -87,7 +163,7 @@ func NewManager() *Manager {
 	return &Manager{
 		agents:         make(map[string]*Agent),
 		agentsByUUID:   make(map[string]*Agent),
-		outputHandlers: make(map[string]chan CommandOutput),
+		outputHandlers: make(map[string]*commandSink),
 	}
 }
 
@@ -131,7 +207,7 @@ func (m *Manager) SendToAgent(uuid string, msg *proto.CommandMessage) error {
 	m.agentsLock.RLock()
 	agent, exists := m.agentsByUUID[uuid]
 	m.agentsLock.RUnlock()
-	if !exists || agent == nil || agent.stream == nil {
+	if !exists || agent == nil {
 		return fmt.Errorf("agent not connected: %s", uuid)
 	}
 	return agent.sendLocked(msg)
@@ -174,11 +250,9 @@ func (m *Manager) RegisterAgent(reg AgentRegistration, stream proto.AgentService
 		agent.Name = reg.Name
 		agent.Group = reg.Group
 		agent.Details = reg.Details
-		agent.lastCheck = time.Now()
+		agent.commandsLock.Lock()
 		agent.availableCommands = cloneCommands(reg.Commands)
-		if agent.runningCommands == nil {
-			agent.runningCommands = make(map[string]int)
-		}
+		agent.commandsLock.Unlock()
 		// Metadata/command refreshes (the handshake and the control-panel "save
 		// agent" flow) pass a nil stream and MUST NOT disturb the agent's live
 		// stream: nil-ing it here breaks the connected agent so the immediately
@@ -186,9 +260,7 @@ func (m *Manager) RegisterAgent(reg AgentRegistration, stream proto.AgentService
 		// "agent stream unavailable". Stream lifecycle is owned solely by
 		// Register/UnregisterAgentStream.
 		if stream != nil {
-			agent.stream = stream
-			agent.status = StatusConnected
-			agent.lastConnected = time.Now()
+			agent.attachStream(stream)
 		}
 		m.agents[agent.Name] = agent
 		return
@@ -200,7 +272,6 @@ func (m *Manager) RegisterAgent(reg AgentRegistration, stream proto.AgentService
 		Name:              reg.Name,
 		Group:             reg.Group,
 		Details:           reg.Details,
-		stream:            stream,
 		status:            StatusDisconnected,
 		lastCheck:         now,
 		lastConnected:     now,
@@ -209,7 +280,7 @@ func (m *Manager) RegisterAgent(reg AgentRegistration, stream proto.AgentService
 		runningCommands:   make(map[string]int),
 	}
 	if stream != nil {
-		agent.status = StatusConnected
+		agent.attachStream(stream)
 	}
 
 	m.agents[agent.Name] = agent
@@ -221,7 +292,7 @@ func (m *Manager) ReloadAgent(uuid string) error {
 	m.agentsLock.RLock()
 	agent, exists := m.agentsByUUID[uuid]
 	m.agentsLock.RUnlock()
-	if !exists || agent == nil || agent.stream == nil {
+	if !exists || agent == nil || agent.Status() != StatusConnected {
 		return nil
 	}
 	return agent.sendLocked(&proto.CommandMessage{Type: "reload_config"})
@@ -241,9 +312,8 @@ func (m *Manager) DisconnectAgent(uuid string) error {
 	delete(m.agents, name)
 	m.agentsLock.Unlock()
 
-	if agent.stream != nil {
-		_ = agent.sendLocked(&proto.CommandMessage{Type: "disconnect"})
-	}
+	// Best effort: an offline agent simply has no stream to receive it.
+	_ = agent.sendLocked(&proto.CommandMessage{Type: "disconnect"})
 
 	return nil
 }
@@ -272,39 +342,22 @@ func (m *Manager) RegisterAgentStream(uuid string, stream proto.AgentService_Str
 		return nil, fmt.Errorf("agent not registered: %s", uuid)
 	}
 
-	agent.stream = stream
-	agent.statusLock.Lock()
-	agent.status = StatusConnected
-	agent.lastConnected = time.Now()
-	agent.lastCheck = time.Now()
-	agent.statusLock.Unlock()
+	agent.attachStream(stream)
 	m.agents[agent.Name] = agent
 
 	return agent, nil
 }
 
-// UnregisterAgentStream marks an agent as disconnected. The caller passes the
-// exact stream it registered: a reload or quick reconnect can attach a newer
-// stream before this (older) goroutine's deferred cleanup runs, and nil-ing the
-// agent's stream then would clobber the live connection — making every later
-// command fail with "agent stream unavailable". So only tear down when this is
-// still the active stream.
-func (m *Manager) UnregisterAgentStream(uuid string, stream proto.AgentService_StreamCommandsServer) {
-	m.agentsLock.Lock()
-	defer m.agentsLock.Unlock()
-
-	agent, exists := m.agentsByUUID[uuid]
-	if !exists {
+// UnregisterAgentStream marks agent as disconnected if stream is still its live
+// stream. It takes the agent pointer returned by RegisterAgentStream rather than
+// looking the UUID up again, so cleanup still runs (and releases commands
+// waiting on the stream) when the agent was deleted from the manager while
+// connected.
+func (m *Manager) UnregisterAgentStream(agent *Agent, stream proto.AgentService_StreamCommandsServer) {
+	if agent == nil {
 		return
 	}
-	if stream != nil && agent.stream != stream {
-		return
-	}
-
-	agent.statusLock.Lock()
-	agent.status = StatusDisconnected
-	agent.stream = nil
-	agent.statusLock.Unlock()
+	agent.detachStream(stream)
 }
 
 // Status returns the current status of the agent
@@ -314,8 +367,10 @@ func (a *Agent) Status() Status {
 	return a.status
 }
 
-func (m *Manager) reserveCommandSlot(agentName, commandName string, maximumQueue int, pluginName string) error {
-	if maximumQueue <= 0 && pluginName != "" {
+// reserveCommandSlot enforces a command's server-side concurrency limit
+// (maximum_queue; a plugin may override it).
+func (a *Agent) reserveCommandSlot(commandName string, maximumQueue int, pluginName string) error {
+	if pluginName != "" {
 		if hasOverride, overrideQueue := plugin.GetPluginMaximumQueue(pluginName); hasOverride {
 			maximumQueue = overrideQueue
 		}
@@ -324,45 +379,31 @@ func (m *Manager) reserveCommandSlot(agentName, commandName string, maximumQueue
 		return nil
 	}
 
-	m.agentsLock.RLock()
-	agent, exists := m.agents[agentName]
-	m.agentsLock.RUnlock()
-	if !exists || agent == nil {
-		return fmt.Errorf("agent not found: %s", agentName)
+	a.runningLock.Lock()
+	defer a.runningLock.Unlock()
+	if a.runningCommands == nil {
+		a.runningCommands = make(map[string]int)
 	}
-
-	agent.runningLock.Lock()
-	defer agent.runningLock.Unlock()
-	if agent.runningCommands == nil {
-		agent.runningCommands = make(map[string]int)
-	}
-	current := agent.runningCommands[commandName]
+	current := a.runningCommands[commandName]
 	if current >= maximumQueue {
 		return fmt.Errorf("execution limit reached for command '%s' (%d/%d)", commandName, current, maximumQueue)
 	}
-	agent.runningCommands[commandName] = current + 1
+	a.runningCommands[commandName] = current + 1
 	return nil
 }
 
-func (m *Manager) releaseCommandSlot(agentName, commandName string) {
-	m.agentsLock.RLock()
-	agent, exists := m.agents[agentName]
-	m.agentsLock.RUnlock()
-	if !exists || agent == nil {
+func (a *Agent) releaseCommandSlot(commandName string) {
+	a.runningLock.Lock()
+	defer a.runningLock.Unlock()
+	current, ok := a.runningCommands[commandName]
+	if !ok {
 		return
 	}
-
-	agent.runningLock.Lock()
-	defer agent.runningLock.Unlock()
-	if agent.runningCommands == nil {
-		return
-	}
-	current := agent.runningCommands[commandName]
 	if current <= 1 {
-		delete(agent.runningCommands, commandName)
+		delete(a.runningCommands, commandName)
 		return
 	}
-	agent.runningCommands[commandName] = current - 1
+	a.runningCommands[commandName] = current - 1
 }
 
 // GetAgents returns a list of all agents with their status and details.
@@ -475,23 +516,6 @@ func (m *Manager) GetAgentStats() map[string]any {
 	}
 }
 
-// CleanupOfflineAgents removes agents that have been offline for more than the specified duration.
-func (m *Manager) CleanupOfflineAgents(maxOfflineDuration time.Duration) int {
-	m.agentsLock.Lock()
-	defer m.agentsLock.Unlock()
-
-	cleaned := 0
-	now := time.Now()
-	for name, agent := range m.agents {
-		if agent.Status() == StatusDisconnected && now.Sub(agent.lastConnected) > maxOfflineDuration {
-			delete(m.agentsByUUID, agent.UUID)
-			delete(m.agents, name)
-			cleaned++
-		}
-	}
-	return cleaned
-}
-
 // GetCommandConfigInternal returns the command configuration for a specific agent and command.
 func (m *Manager) GetCommandConfigInternal(agentName, commandName string) (config.CommandInfo, bool) {
 	return m.getCommandConfig(agentName, commandName)
@@ -506,21 +530,14 @@ func (m *Manager) buildAgentInfo(name string, agent *Agent) map[string]any {
 	agent.commandsLock.RLock()
 	commands := make([]map[string]any, len(agent.availableCommands))
 	for i, cmd := range agent.availableCommands {
-		// Report the EFFECTIVE ignore_target so the frontend gates the target
-		// input/Run button correctly: a plugin can force ignore_target regardless
-		// of the command's own flag.
-		ignoreTarget := cmd.IgnoreTarget
-		if cmd.UsePlugin != "" {
-			if hasOverride, pluginIgnore := plugin.GetPluginIgnoreTarget(cmd.UsePlugin); hasOverride {
-				ignoreTarget = pluginIgnore
-			}
-		}
+		// This is served to anonymous visitors, so it deliberately omits the
+		// command template: the agent's command lines (paths, flags, internal
+		// tooling) are operator configuration, not public information. The
+		// EFFECTIVE ignore_target is reported so the frontend gates the target
+		// input correctly.
 		commands[i] = map[string]any{
 			"name":          cmd.Name,
-			"template":      cmd.Template,
-			"use_plugin":    cmd.UsePlugin,
-			"ignore_target": ignoreTarget,
-			"maxmium_queue": cmd.MaximumQueue,
+			"ignore_target": EffectiveIgnoreTarget(cmd),
 		}
 	}
 	agent.commandsLock.RUnlock()
@@ -537,20 +554,27 @@ func (m *Manager) buildAgentInfo(name string, agent *Agent) map[string]any {
 			"description": agent.Details.Description,
 			"group":       agent.Group,
 		},
-		"connection_info": map[string]any{
-			"first_seen":       agent.firstSeen.Format("2006-01-02 15:04:05"),
-			"last_connected":   agent.lastConnected.Format("2006-01-02 15:04:05"),
-			"offline_duration": m.calculateOfflineDuration(agent),
-		},
+		"connection_info": m.connectionInfo(agent),
 	}
 }
 
-func (m *Manager) calculateOfflineDuration(agent *Agent) string {
+func (m *Manager) connectionInfo(agent *Agent) map[string]any {
+	agent.statusLock.RLock()
+	firstSeen, lastConnected := agent.firstSeen, agent.lastConnected
+	agent.statusLock.RUnlock()
+	return map[string]any{
+		"first_seen":       firstSeen.Format("2006-01-02 15:04:05"),
+		"last_connected":   lastConnected.Format("2006-01-02 15:04:05"),
+		"offline_duration": m.calculateOfflineDuration(agent, lastConnected),
+	}
+}
+
+func (m *Manager) calculateOfflineDuration(agent *Agent, lastConnected time.Time) string {
 	if agent.Status() == StatusConnected {
 		return ""
 	}
 
-	duration := time.Since(agent.lastConnected)
+	duration := time.Since(lastConnected)
 	switch {
 	case duration < time.Minute:
 		return "Just offline"
@@ -584,63 +608,24 @@ func (m *Manager) getSortedAgents() ([]string, []map[string]any) {
 }
 
 func (m *Manager) handleCommandOutputProto(msg *proto.CommandMessage) {
-	commandID := msg.CommandID
-	if commandID == "" {
+	if msg.CommandID == "" {
 		return
 	}
-
-	output := msg.Output
-	errorMsg := msg.Error
-	isComplete := msg.IsComplete
-	isError := msg.IsError
-	if errorMsg != "" {
-		output = errorMsg
-		isError = true
-	}
-
 	m.outputHandlersLock.RLock()
-	handler, exists := m.outputHandlers[commandID]
+	sink, exists := m.outputHandlers[msg.CommandID]
 	m.outputHandlersLock.RUnlock()
 	if !exists {
-		return
+		return // nobody is waiting (stopped, client gone, or a stale command)
 	}
-
-	select {
-	case handler <- CommandOutput{Output: output, IsError: isError, IsComplete: isComplete}:
-	case <-time.After(5 * time.Second):
-	}
-}
-
-// registerOutputHandler registers a handler for command output
-func (m *Manager) registerOutputHandler(commandID string, handler chan CommandOutput) {
-	m.outputHandlersLock.Lock()
-	m.outputHandlers[commandID] = handler
-	m.outputHandlersLock.Unlock()
-}
-
-// unregisterOutputHandler removes a handler for command output
-func (m *Manager) unregisterOutputHandler(commandID string) {
-	m.outputHandlersLock.Lock()
-	delete(m.outputHandlers, commandID)
-	m.outputHandlersLock.Unlock()
+	sink.push(msg) // never blocks the agent's receive loop
 }
 
 func (m *Manager) getCommandConfig(agentName, commandName string) (config.CommandInfo, bool) {
-	m.agentsLock.RLock()
-	agent, exists := m.agents[agentName]
-	m.agentsLock.RUnlock()
-	if !exists {
+	agent := m.getAgent(agentName)
+	if agent == nil {
 		return config.CommandInfo{}, false
 	}
-
-	agent.commandsLock.RLock()
-	defer agent.commandsLock.RUnlock()
-	for _, cmd := range agent.availableCommands {
-		if cmd.Name == commandName {
-			return cmd, true
-		}
-	}
-	return config.CommandInfo{}, false
+	return agent.commandConfig(commandName)
 }
 
 func (m *Manager) getAgent(name string) *Agent {
@@ -649,22 +634,19 @@ func (m *Manager) getAgent(name string) *Agent {
 	return m.agents[name]
 }
 
-func parseCommand(command string) (string, string, error) {
-	parts := strings.SplitN(strings.TrimSpace(command), " ", 2)
-	if len(parts) == 0 || parts[0] == "" {
-		return "", "", fmt.Errorf("empty command")
-	}
-
-	commandName := parts[0]
-	target := ""
-	if len(parts) > 1 {
-		target = parts[1]
-	}
-	return commandName, target, nil
-}
-
 func cloneCommands(commands []config.CommandInfo) []config.CommandInfo {
 	result := make([]config.CommandInfo, len(commands))
 	copy(result, commands)
 	return result
+}
+
+// AgentState reports whether an agent with this name is registered and whether
+// it currently has a live stream. It is the cheap check used before dispatching
+// a command (GetAgents builds the full per-agent document).
+func (m *Manager) AgentState(name string) (found, online bool) {
+	agent := m.getAgent(name)
+	if agent == nil {
+		return false, false
+	}
+	return true, agent.Status() == StatusConnected
 }

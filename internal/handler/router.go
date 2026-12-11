@@ -2,9 +2,9 @@ package handler
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -25,16 +25,11 @@ import (
 // Handler handles HTTP requests and implements gRPC service
 type Handler struct {
 	agentManager    *agent.Manager
-	clients         map[*interface{}]bool
-	clientIPs       map[*interface{}]string
-	clientSessions  map[*interface{}]string
-	sessionConns    map[string]*interface{}
-	commandSessions map[string]string
-	clientsLock     sync.RWMutex
-	activeCommands  map[string]chan bool
-	commandsLock    sync.RWMutex
+	activeCommands  map[string]chan struct{}
+	commandsLock    sync.Mutex
 	webDir          string
 	rateLimiter     *RateLimiter
+	loginLimiter    *loginLimiter
 	store           *serverstore.Store
 	controlSessions sync.Map
 	runtimeMu       sync.RWMutex
@@ -57,20 +52,16 @@ type Handler struct {
 
 // NewHandler creates a new handler
 func NewHandler(agentManager *agent.Manager, store *serverstore.Store, runtimeSettings config.RuntimeSettings) *Handler {
-	rateLimiter := NewRateLimiter(runtimeSettings)
-
-	return &Handler{
+	h := &Handler{
 		agentManager:    agentManager,
-		clients:         make(map[*interface{}]bool),
-		clientIPs:       make(map[*interface{}]string),
-		clientSessions:  make(map[*interface{}]string),
-		sessionConns:    make(map[string]*interface{}),
-		commandSessions: make(map[string]string),
-		activeCommands:  make(map[string]chan bool),
-		rateLimiter:     rateLimiter,
+		activeCommands:  make(map[string]chan struct{}),
+		rateLimiter:     NewRateLimiter(runtimeSettings),
+		loginLimiter:    newLoginLimiter(),
 		store:           store,
 		runtimeSettings: runtimeSettings,
 	}
+	go h.runJanitor()
+	return h
 }
 
 // GetRuntimeSettings returns current hot runtime settings.
@@ -109,7 +100,7 @@ func (h *Handler) Handshake(ctx context.Context, req *proto.HandshakeRequest) (*
 		logger.Warnf("Unauthorized agent connection attempt for uuid: %s", req.UUID)
 		return nil, status.Errorf(codes.Unauthenticated, "unknown agent uuid")
 	}
-	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(record.Token)), []byte(strings.TrimSpace(req.Token))) != 1 {
+	if !passwordsEqual(strings.TrimSpace(req.Token), strings.TrimSpace(record.Token)) {
 		logger.Warnf("Invalid token for agent uuid: %s", req.UUID)
 		return nil, status.Errorf(codes.Unauthenticated, "invalid agent token")
 	}
@@ -154,7 +145,7 @@ func (h *Handler) StreamCommands(stream proto.AgentService_StreamCommandsServer)
 	if err != nil {
 		return status.Error(codes.NotFound, err.Error())
 	}
-	defer h.agentManager.UnregisterAgentStream(uuidValue, stream)
+	defer h.agentManager.UnregisterAgentStream(agentInfo, stream)
 
 	logger.Infof("Agent stream connected: %s (%s)", agentInfo.Name, uuidValue)
 	h.pushProbeConfigToAgent(uuidValue)
@@ -207,6 +198,7 @@ func (h *Handler) SetupRoutes(mux *http.ServeMux, webDir string) {
 	mux.HandleFunc("/api/stop", h.handleStopCommand)
 	mux.HandleFunc("/api/control/login", h.handleControlLogin)
 	mux.HandleFunc("/api/control/session", h.handleControlSession)
+	mux.HandleFunc("/api/control/logout", h.handleControlLogout)
 	mux.HandleFunc("/api/control/agents", h.handleControlAgents)
 	mux.HandleFunc("/api/control/agents/order", h.handleControlAgentsOrder)
 	mux.HandleFunc("/api/control/agents/", h.handleControlAgentByUUID)
@@ -218,8 +210,28 @@ func (h *Handler) SetupRoutes(mux *http.ServeMux, webDir string) {
 	mux.HandleFunc("/api/probes/series", h.handleProbesSeries)
 	mux.HandleFunc("/api/probes/meta", h.handleProbesMeta)
 
-	fs := http.FileServer(http.Dir(webDir))
-	mux.Handle("/assets/", fs)
+	// Vite emits content-hashed file names under /assets/, so they can be cached
+	// forever. Directory listings are never served.
+	assets := http.FileServer(noDirFS{http.Dir(webDir)})
+	mux.Handle("/assets/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		assets.ServeHTTP(w, r)
+	}))
+}
+
+// noDirFS hides directories from http.FileServer so it never renders a listing.
+type noDirFS struct{ fs http.FileSystem }
+
+func (n noDirFS) Open(name string) (http.File, error) {
+	f, err := n.fs.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	if info, statErr := f.Stat(); statErr != nil || info.IsDir() {
+		_ = f.Close()
+		return nil, os.ErrNotExist
+	}
+	return f, nil
 }
 
 // RegisterGRPCServer registers the gRPC service

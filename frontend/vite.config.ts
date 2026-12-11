@@ -23,6 +23,7 @@ export default defineConfig({
         }
       }
     },
+    emptyOutDir: true,
     minify: 'esbuild',
     chunkSizeWarningLimit: 1000
   }

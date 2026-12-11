@@ -1,26 +1,6 @@
 import React, { useState, useMemo, useCallback } from 'react';
-import { Server, CheckCircle, XCircle, ChevronDown, ChevronUp } from 'lucide-react';
+import { Server, ChevronDown, Search } from 'lucide-react';
 import { AgentGroupData, Agent } from '../types/yals';
-
-interface AgentDetailsProps {
-  agent: Agent;
-  isExpanded: boolean;
-}
-
-const AgentDetails: React.FC<AgentDetailsProps> = React.memo(({ agent, isExpanded }) => {
-  if (!isExpanded || !agent.details) return null;
-
-  return (
-    <div className="agent-details">
-      <p className="agent-details-text">
-        <span className="font-medium">Test IP:</span> {agent.details.test_ip}
-      </p>
-      <p className="agent-details-text">
-        {agent.details.description}
-      </p>
-    </div>
-  );
-});
 
 interface AgentItemProps {
   agent: Agent;
@@ -28,7 +8,8 @@ interface AgentItemProps {
   isSelected: boolean;
   isOnline: boolean;
   disabled?: boolean;
-  onToggle: () => void;
+  onSelect: () => void;
+  onToggleDetails: () => void;
 }
 
 const AgentItem: React.FC<AgentItemProps> = React.memo(({
@@ -37,171 +18,188 @@ const AgentItem: React.FC<AgentItemProps> = React.memo(({
   isSelected,
   isOnline,
   disabled = false,
-  onToggle
+  onSelect,
+  onToggleDetails
 }) => {
-  const StatusIcon = isOnline ? CheckCircle : XCircle;
+  const details = agent.details;
+  const subtitle = [details?.location, details?.datacenter].filter(Boolean).join(' · ');
+  const hasMore = !!(details?.test_ip || details?.description);
 
   return (
-    <div className={`agent-item-container ${isOnline ? 'online' : 'offline'} ${isSelected ? 'selected' : ''} ${disabled ? 'opacity-60 pointer-events-none' : ''}`}>
-      <div
-        className="agent-item-header"
-        onClick={() => {
-          if (!disabled) {
-            onToggle();
-          }
-        }}
-      >
-        <div className="flex items-center gap-2 flex-1 min-w-0">
-          <StatusIcon className={`status-icon ${isOnline ? 'online' : 'offline'}`} />
-          <div className="min-w-0 flex-1">
-            <h3 className={`text-sm font-medium truncate ${
-              isOnline ? 'u-text' : 'u-text-muted'
-            }`}>
-              {agent.name}
-            </h3>
-            {agent.details && (
-              <p className="agent-details-text">
-                {agent.details.location} - {agent.details.datacenter}
-              </p>
-            )}
-          </div>
-        </div>
-        {isExpanded ? (
-          <ChevronUp className="w-4 h-4 u-text-faint ml-2 flex-shrink-0" />
-        ) : (
-          <ChevronDown className="w-4 h-4 u-text-faint ml-2 flex-shrink-0" />
+    <div className={`agent-item-container ${isOnline ? 'online' : 'offline'} ${isSelected ? 'selected' : ''} ${disabled ? 'is-disabled' : ''}`}>
+      <div className="agent-item-header">
+        <button
+          type="button"
+          className="agent-item-main"
+          onClick={onSelect}
+          disabled={disabled || !isOnline}
+          aria-pressed={isSelected}
+          title={isOnline ? `Use ${agent.name}` : `${agent.name} is offline`}
+        >
+          <span className={`status-indicator ${isOnline ? 'online' : 'offline'}`} aria-label={isOnline ? 'Online' : 'Offline'} />
+          <span className="min-w-0 flex-1 text-left">
+            <span className={`agent-item-name ${isOnline ? 'u-text' : 'u-text-muted'}`}>{agent.name}</span>
+            {subtitle && <span className="agent-details-text block truncate">{subtitle}</span>}
+          </span>
+        </button>
+        {hasMore && (
+          <button
+            type="button"
+            className="agent-item-expand"
+            onClick={onToggleDetails}
+            aria-expanded={isExpanded}
+            aria-label={isExpanded ? 'Hide node details' : 'Show node details'}
+          >
+            <ChevronDown className={`w-4 h-4 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
+          </button>
         )}
       </div>
 
-      <AgentDetails agent={agent} isExpanded={isExpanded} />
+      {isExpanded && hasMore && (
+        <div className="agent-details">
+          {details?.test_ip && (
+            <p className="agent-details-text">
+              <span className="font-medium">Test IP:</span> <span className="agent-details-mono">{details.test_ip}</span>
+            </p>
+          )}
+          {details?.description && <p className="agent-details-text">{details.description}</p>}
+        </div>
+      )}
     </div>
   );
 });
+
+AgentItem.displayName = 'AgentItem';
 
 interface AgentSelectorProps {
   groups: AgentGroupData;
   selectedAgent: string | null;
   disabled?: boolean;
+  loading?: boolean;
   onSelectAgent: (agentName: string) => void;
 }
+
+// Show a search box once there are enough nodes for it to help.
+const SEARCH_THRESHOLD = 8;
 
 export const AgentSelector: React.FC<AgentSelectorProps> = React.memo(({
   groups,
   selectedAgent,
   disabled = false,
+  loading = false,
   onSelectAgent
 }) => {
   const [selectedGroup, setSelectedGroup] = useState('all');
   const [expandedAgent, setExpandedAgent] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
 
-  const groupConfig = useMemo(() => {
+  const groupList = useMemo(() => {
     if (Array.isArray(groups)) {
       return groups
         .filter(group => Array.isArray(group.agents))
-        .map(group => ({
-          name: group.name,
-          agents: group.agents.map(agent => agent.name)
-        }));
+        .map(group => ({ name: group.name, agents: group.agents }));
     }
-
     return Object.entries(groups)
       .filter(([, agents]) => Array.isArray(agents))
-      .map(([groupName, agents]) => ({
-        name: groupName,
-        agents: agents.map(agent => agent.name)
-      }));
+      .map(([name, agents]) => ({ name, agents }));
   }, [groups]);
 
+  const allAgents = useMemo(() => groupList.flatMap(group => group.agents), [groupList]);
+
   const filteredAgents = useMemo(() => {
-    if (selectedGroup === 'all') {
-      if (Array.isArray(groups)) {
-        return groups.flatMap(group => group.agents || []);
-      }
-      return Object.values(groups).flat();
-    }
-
-    if (Array.isArray(groups)) {
-      const selectedGroupData = groups.find(group => group.name === selectedGroup);
-      return selectedGroupData?.agents || [];
-    }
-
-    return groups[selectedGroup] || [];
-  }, [groups, selectedGroup]);
+    const inGroup = selectedGroup === 'all'
+      ? allAgents
+      : groupList.find(group => group.name === selectedGroup)?.agents || [];
+    const q = query.trim().toLowerCase();
+    if (!q) return inGroup;
+    return inGroup.filter(agent =>
+      [agent.name, agent.details?.location, agent.details?.datacenter]
+        .some(v => (v || '').toLowerCase().includes(q))
+    );
+  }, [allAgents, groupList, query, selectedGroup]);
 
   const { onlineAgents, offlineAgents } = useMemo(() => ({
     onlineAgents: filteredAgents.filter(agent => agent.status === 1),
     offlineAgents: filteredAgents.filter(agent => agent.status !== 1)
   }), [filteredAgents]);
 
-  const handleAgentToggle = useCallback((agent: Agent) => {
-    if (disabled) {
-      return;
-    }
-    onSelectAgent(agent.name);
-    setExpandedAgent(expandedAgent === agent.name ? null : agent.name);
-  }, [disabled, onSelectAgent, expandedAgent]);
+  const totalOnline = useMemo(() => allAgents.filter(agent => agent.status === 1).length, [allAgents]);
+
+  const toggleDetails = useCallback((name: string) => {
+    setExpandedAgent(current => (current === name ? null : name));
+  }, []);
+
+  const renderAgent = (agent: Agent, online: boolean) => (
+    <AgentItem
+      key={agent.name}
+      agent={agent}
+      isExpanded={expandedAgent === agent.name}
+      isSelected={selectedAgent === agent.name}
+      isOnline={online}
+      disabled={disabled}
+      onSelect={() => onSelectAgent(agent.name)}
+      onToggleDetails={() => toggleDetails(agent.name)}
+    />
+  );
 
   return (
-    <div className="u-surface shadow-sm border u-border p-4 rounded-md">
-      <div className="flex items-center justify-between mb-3">
-        <div className="flex items-center gap-2">
-          <Server className="w-4 h-4 u-text-muted" />
-          <h2 className="text-base font-semibold u-text">Servers</h2>
-          <span className="text-xs u-text-muted">({onlineAgents.length} online)</span>
+    <div className="panel-card">
+      <div className="flex items-center justify-between gap-2 mb-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <Server className="w-4 h-4 u-text-muted flex-shrink-0" />
+          <h2 className="text-base font-semibold u-text">Nodes</h2>
+          <span className="text-xs u-text-muted whitespace-nowrap">{totalOnline}/{allAgents.length} online</span>
         </div>
-        <select
-          value={selectedGroup}
-          onChange={(e) => setSelectedGroup(e.target.value)}
-          className="command-select"
-          disabled={disabled}
-        >
-          <option value="all" className="font-medium">All Nodes</option>
-          {groupConfig.map(group => (
-            <option key={group.name} value={group.name} className="font-medium">
-              {group.name} ({group.agents.length})
-            </option>
-          ))}
-        </select>
+        {groupList.length > 1 && (
+          <select
+            value={selectedGroup}
+            onChange={(e) => setSelectedGroup(e.target.value)}
+            className="command-select"
+            disabled={disabled}
+            aria-label="Filter by group"
+          >
+            <option value="all">All groups</option>
+            {groupList.map(group => (
+              <option key={group.name} value={group.name}>
+                {group.name} ({group.agents.length})
+              </option>
+            ))}
+          </select>
+        )}
       </div>
 
-      {filteredAgents.length === 0 ? (
+      {allAgents.length >= SEARCH_THRESHOLD && (
+        <div className="agent-search">
+          <Search className="w-3.5 h-3.5 u-text-faint" aria-hidden="true" />
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search nodes"
+            aria-label="Search nodes"
+            className="agent-search-input"
+          />
+        </div>
+      )}
+
+      {loading && allAgents.length === 0 ? (
+        <div className="space-y-2" aria-hidden="true">
+          {[0, 1, 2].map(i => <div key={i} className="agent-skeleton" />)}
+        </div>
+      ) : filteredAgents.length === 0 ? (
         <div className="text-center py-6 u-text-muted">
-          <p className="text-sm">No nodes available</p>
+          <p className="text-sm">{allAgents.length === 0 ? 'No nodes available' : 'No nodes match your filter'}</p>
         </div>
       ) : (
         <div className="space-y-2">
-          {onlineAgents.map((agent) => (
-            <AgentItem
-              key={agent.name}
-              agent={agent}
-              isExpanded={expandedAgent === agent.name}
-              isSelected={selectedAgent === agent.name}
-              isOnline={true}
-              disabled={disabled}
-              onToggle={() => handleAgentToggle(agent)}
-            />
-          ))}
+          {onlineAgents.map(agent => renderAgent(agent, true))}
 
           {offlineAgents.length > 0 && (
             <>
               <div className="border-t u-border pt-2 mt-4">
                 <h3 className="text-xs font-medium u-text-muted mb-2">Offline</h3>
               </div>
-              {offlineAgents.map((agent) => (
-                <AgentItem
-                  key={agent.name}
-                  agent={agent}
-                  isExpanded={expandedAgent === agent.name}
-                  isSelected={selectedAgent === agent.name}
-                  isOnline={false}
-                  disabled={disabled}
-                  onToggle={() => {
-                    if (!disabled) {
-                      setExpandedAgent(expandedAgent === agent.name ? null : agent.name);
-                    }
-                  }}
-                />
-              ))}
+              {offlineAgents.map(agent => renderAgent(agent, false))}
             </>
           )}
         </div>
@@ -209,3 +207,5 @@ export const AgentSelector: React.FC<AgentSelectorProps> = React.memo(({
     </div>
   );
 });
+
+AgentSelector.displayName = 'AgentSelector';

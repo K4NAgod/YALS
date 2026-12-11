@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -37,42 +38,53 @@ const (
 	Domain
 )
 
-// ValidateInput validates the input and returns its type
+// maxTargetLength bounds a target string (host plus optional port).
+const maxTargetLength = 256
+
+// domainPattern matches a fully-qualified host name: dot-separated labels of
+// 1–63 alphanumerics/hyphens (not starting or ending with a hyphen) ending in an
+// alphabetic TLD. It is compiled once instead of on every validation.
+var domainPattern = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$`)
+
+// ValidateInput validates a command target and returns its type.
+//
+// The input must already be exactly the target: any whitespace or control
+// character (including surrounding whitespace) is rejected rather than trimmed.
+// Targets are substituted into command lines on agents, and some templates run
+// through a shell, where a newline is a command separator — so a value that only
+// validates "after trimming" must never be accepted as-is. Callers that accept
+// user input should trim it once and then pass the trimmed value everywhere.
 func ValidateInput(input string) InputType {
+	if input == "" || len(input) > maxTargetLength {
+		return InvalidInput
+	}
+	for _, r := range input {
+		if r <= ' ' || r == 0x7f {
+			return InvalidInput
+		}
+	}
 
-	// Check if input length exceeds 256 characters
-	if len(input) > 256 {
+	// A trailing colon would be an empty port ("1.1.1.1:", "[::1]:").
+	if strings.HasSuffix(input, ":") {
 		return InvalidInput
 	}
 
-	// Trim whitespace
-	input = strings.TrimSpace(input)
-
-	// Check if input is empty
-	if input == "" {
-		return InvalidInput
-	}
-
-	// Extract host and port
 	host, port := extractHostPort(input)
 	if host == "" {
 		return InvalidInput
 	}
 
-	// Validate port if present
 	if port != "" {
-		matched, err := regexp.MatchString(`^\d+$`, port)
-		if err != nil || !matched {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 || strings.HasPrefix(port, "+") {
 			return InvalidInput
 		}
 	}
 
-	// Check if host is an IP address (IPv4 or IPv6)
 	if net.ParseIP(host) != nil {
 		return IPAddress
 	}
 
-	// Check if host is a valid domain name
 	if isValidDomain(host) {
 		return Domain
 	}
@@ -148,12 +160,8 @@ func extractHostPort(input string) (host, port string) {
 
 // isValidDomain checks if the input is a valid domain name
 func isValidDomain(domain string) bool {
-	// Domain name validation regex
-	// This is a simplified version, real domain validation is more complex
-	pattern := `^([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$`
-
-	matched, err := regexp.MatchString(pattern, domain)
-	return err == nil && matched
+	// 253 is the maximum length of a textual DNS name.
+	return len(domain) <= 253 && domainPattern.MatchString(domain)
 }
 
 // SanitizeCommand ensures the command is safe to execute

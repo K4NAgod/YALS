@@ -1,10 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AgentSelector } from '../components/AgentSelector';
-import { CommandPanel } from '../components/CommandPanel';
+import { CommandPanel, RunInfo } from '../components/CommandPanel';
 import { PageHeader } from '../components/PageHeader';
 import { PageFooter } from '../components/PageFooter';
 import { CustomConfig } from '../hooks/useCustomConfig';
-import { useYalsClient } from '../hooks/useYalsClient';
+import { CommandError, useYalsClient } from '../hooks/useYalsClient';
 import { CommandType, IPVersion } from '../types/yals';
 import { getErrorMessage } from '../utils/error';
 
@@ -12,12 +12,21 @@ interface LookingGlassProps {
   config: CustomConfig;
 }
 
-// The public looking-glass home page: agent picker + command runner. It owns its
-// own client connection, so it is the only place that opens the gRPC-web stream.
+// Status lines are appended to the transcript with ANSI colors so they render
+// distinctly in the terminal without a separate error widget.
+const yellow = (s: string) => `\x1b[33m${s}\x1b[0m`;
+const red = (s: string) => `\x1b[31m${s}\x1b[0m`;
+
+interface FinishedRun {
+  output: string;
+  note?: string;
+}
+
+// The public looking-glass home page: agent picker + command runner.
 export function LookingGlass({ config }: LookingGlassProps) {
   const {
     isConnected,
-    isConnecting,
+    connectionError,
     groups,
     selectedAgent,
     activeCommands,
@@ -30,40 +39,61 @@ export function LookingGlass({ config }: LookingGlassProps) {
     stopCommand
   } = useYalsClient();
 
-  const isCommandRunning = activeCommands.size > 0;
-  const [latestOutput, setLatestOutput] = useState<string | null>(null);
+  const isRunning = activeCommands.size > 0;
+  const [run, setRun] = useState<RunInfo>({ status: 'idle', label: '' });
+  const [finished, setFinished] = useState<FinishedRun | null>(null);
 
+  // Connect once on mount; connect() itself schedules retries with backoff.
   useEffect(() => {
-    if (!isConnected && !isConnecting) {
-      connect().catch(() => {
-        // Connection errors are handled inside connect() (retry/backoff);
-        // swallow here to avoid an unhandled promise rejection.
-      });
-    }
-  }, [connect, isConnected, isConnecting]);
+    void connect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  const handleExecuteCommand = async (command: CommandType, target: string, ipVersion: IPVersion) => {
+  const handleExecuteCommand = useCallback(async (command: CommandType, target: string, ipVersion: IPVersion) => {
+    const label = [command, target, selectedAgent ? `@ ${selectedAgent}` : ''].filter(Boolean).join(' ');
+    const startedAt = Date.now();
+    setFinished(null);
+    clearAllStreamingOutputs();
+    setRun({ status: 'running', label, startedAt });
     try {
-      setLatestOutput(null);
-      clearAllStreamingOutputs();
       const { response } = await executeCommand(command, target, ipVersion);
-      setLatestOutput(response.output || '');
+      setFinished({
+        output: response.output || '',
+        note: response.stopped ? yellow('*** Command stopped ***') : undefined
+      });
+      setRun({ status: response.stopped ? 'stopped' : 'done', label, startedAt, finishedAt: Date.now() });
     } catch (error: unknown) {
-      console.error('Command execution failed:', error);
-      setLatestOutput(getErrorMessage(error) || 'Command execution failed');
+      const output = error instanceof CommandError ? error.output : '';
+      setFinished({ output, note: red(getErrorMessage(error) || 'Command execution failed') });
+      setRun({ status: 'failed', label, startedAt, finishedAt: Date.now() });
+    } finally {
+      clearAllStreamingOutputs();
     }
-  };
+  }, [clearAllStreamingOutputs, executeCommand, selectedAgent]);
 
-  const handleStopCommand = () => {
-    if (activeCommands.size > 0) {
-      const firstActiveCommand = Array.from(activeCommands)[0];
-      const currentOutput = streamingOutputs.get(firstActiveCommand) || '';
-      stopCommand(firstActiveCommand);
-      if (currentOutput) {
-        setLatestOutput(`${currentOutput}\n\n*** Command Stopped ***`);
-      }
+  const handleStopCommand = useCallback(() => {
+    activeCommands.forEach((commandId) => {
+      void stopCommand(commandId);
+    });
+  }, [activeCommands, stopCommand]);
+
+  const handleClear = useCallback(() => {
+    setFinished(null);
+    clearAllStreamingOutputs();
+    setRun({ status: 'idle', label: '' });
+  }, [clearAllStreamingOutputs]);
+
+  // While running, show the live stream; afterwards the final transcript plus
+  // its status note. null means "nothing run yet" (placeholder).
+  const output = useMemo<string | null>(() => {
+    if (isRunning) {
+      const outputs = Array.from(streamingOutputs.values());
+      return outputs[outputs.length - 1] ?? '';
     }
-  };
+    if (!finished) return null;
+    if (!finished.note) return finished.output;
+    return finished.output ? `${finished.output}\n\n${finished.note}` : finished.note;
+  }, [finished, isRunning, streamingOutputs]);
 
   return (
     <div className="app-container">
@@ -71,13 +101,17 @@ export function LookingGlass({ config }: LookingGlassProps) {
 
       <main className="main-content">
         <div className="container">
+          {connectionError && !isConnected && (
+            <div className="banner banner-error" role="alert">{connectionError}</div>
+          )}
           <div className="grid-container">
-            <div className="agent-item-container">
+            <div className="agent-panel-container">
               <AgentSelector
                 groups={groups}
                 selectedAgent={selectedAgent}
                 onSelectAgent={setSelectedAgent}
-                disabled={isCommandRunning}
+                disabled={isRunning}
+                loading={!isConnected && !connectionError}
               />
             </div>
 
@@ -85,16 +119,13 @@ export function LookingGlass({ config }: LookingGlassProps) {
               <CommandPanel
                 selectedAgent={selectedAgent}
                 isConnected={isConnected}
-                activeCommands={activeCommands}
+                isRunning={isRunning}
+                run={run}
+                output={output}
+                commands={commands}
                 onExecuteCommand={handleExecuteCommand}
                 onStopCommand={handleStopCommand}
-                onClearOutput={() => {
-                  setLatestOutput(null);
-                  clearAllStreamingOutputs();
-                }}
-                latestOutput={latestOutput}
-                streamingOutputs={streamingOutputs}
-                commands={commands}
+                onClearOutput={handleClear}
               />
             </div>
           </div>

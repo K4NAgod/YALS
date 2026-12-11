@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"sort"
@@ -14,6 +15,7 @@ import (
 	"YALS/internal/probe"
 	"YALS/internal/proto"
 	serverstore "YALS/internal/store/server"
+	"YALS/internal/validator"
 )
 
 const (
@@ -471,6 +473,7 @@ func (h *Handler) handleControlTargets(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(payload)
 
 	case http.MethodPut:
+		limitBody(w, r, maxControlBodyBytes)
 		var payload probeConfigPayload
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			http.Error(w, "Invalid request body", http.StatusBadRequest)
@@ -482,6 +485,23 @@ func (h *Handler) handleControlTargets(w http.ResponseWriter, r *http.Request) {
 		}
 		if payload.IntervalSec <= 0 {
 			payload.IntervalSec = 60
+		}
+		if payload.IntervalSec < minProbeInterval || payload.IntervalSec > maxProbeInterval {
+			http.Error(w, fmt.Sprintf("probe interval must be between %d and %d seconds", minProbeInterval, maxProbeInterval), http.StatusBadRequest)
+			return
+		}
+		for i := range payload.Targets {
+			t := &payload.Targets[i]
+			t.Name = strings.TrimSpace(t.Name)
+			t.IP = strings.TrimSpace(t.IP)
+			t.Location = strings.TrimSpace(t.Location)
+			t.ISP = strings.TrimSpace(t.ISP)
+			if strings.EqualFold(t.Protocol, "TCP") {
+				t.Protocol = "TCP"
+			} else {
+				t.Protocol = "ICMP"
+				t.Port = 0
+			}
 		}
 
 		if err := probe.Save(h.probePath, payload.Targets); err != nil {
@@ -506,7 +526,18 @@ func (h *Handler) handleControlTargets(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// Probe interval bounds: very short intervals turn every agent into a
+// continuous pinger (and grow probe_results quickly).
+const (
+	minProbeInterval = 10
+	maxProbeInterval = 3600
+	maxProbeTargets  = 500
+)
+
 func validateProbeTargets(targets []probe.Target) error {
+	if len(targets) > maxProbeTargets {
+		return fmt.Errorf("at most %d probe targets are allowed", maxProbeTargets)
+	}
 	seen := make(map[string]bool, len(targets))
 	for i, t := range targets {
 		name := strings.TrimSpace(t.Name)
@@ -519,6 +550,15 @@ func validateProbeTargets(targets []probe.Target) error {
 		seen[name] = true
 		if strings.TrimSpace(t.IP) == "" {
 			return fmt.Errorf("target %q: IP is required", name)
+		}
+		// The address is handed to every agent's pinger/dialer; it must be a bare
+		// IP or host name (the port is a separate field).
+		if addr := strings.TrimSpace(t.IP); net.ParseIP(addr) == nil &&
+			(strings.Contains(addr, ":") || validator.ValidateInput(addr) != validator.Domain) {
+			return fmt.Errorf("target %q: %q is not a valid IP address or host name", name, t.IP)
+		}
+		if len(name) > 64 || len(t.Location) > 64 || len(t.ISP) > 64 {
+			return fmt.Errorf("target %q: name, location and ISP must be at most 64 characters", name)
 		}
 		if strings.EqualFold(strings.TrimSpace(t.Protocol), "TCP") && (t.Port < 1 || t.Port > 65535) {
 			return fmt.Errorf("target %q: TCP requires a port between 1 and 65535", name)

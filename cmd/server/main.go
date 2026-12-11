@@ -53,6 +53,17 @@ func main() {
 
 	setupLogging(cfg.Server.LogLevel)
 
+	switch cfg.Server.Password {
+	case "":
+		logger.Warnf("server.password is empty: the control panel is DISABLED until a password is set in %s", *configFile)
+	case "your_password":
+		logger.Warnf("server.password is still the sample value from config.yaml — change it before exposing this server")
+	default:
+		if len(cfg.Server.Password) < 12 {
+			logger.Warnf("server.password is short (%d characters); use at least 12", len(cfg.Server.Password))
+		}
+	}
+
 	store, err := serverstore.NewStore(cfg.Database.Path)
 	if err != nil {
 		logger.Fatalf("Failed to initialize SQLite store: %v", err)
@@ -102,6 +113,7 @@ func main() {
 	h.RegisterGRPCServer(grpcServer)
 	mux := http.NewServeMux()
 	h.SetupRoutes(mux, *webDir)
+	web := handler.SecurityHeaders(mux)
 
 	server := &http.Server{
 		Addr: addr,
@@ -109,9 +121,16 @@ func main() {
 			if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
 				grpcServer.ServeHTTP(w, r)
 			} else {
-				mux.ServeHTTP(w, r)
+				web.ServeHTTP(w, r)
 			}
 		}),
+		// Bound how long a client may take to send headers (slowloris) and how
+		// long idle keep-alive connections are held. There is deliberately no
+		// Read/WriteTimeout: command output (SSE) and agent gRPC streams are
+		// long-lived by design.
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 		TLSConfig: &tls.Config{
 			Certificates: []tls.Certificate{serverCert},
 			MinVersion:   tls.VersionTLS12,
@@ -135,8 +154,26 @@ func main() {
 	<-stop
 	logger.Info("Shutting down server...")
 
-	grpcServer.GracefulStop()
-	_ = server.Shutdown(context.Background())
+	// Agent streams never end on their own, so GracefulStop alone would block
+	// forever: give in-flight RPCs a moment, then force the rest closed.
+	grpcStopped := make(chan struct{})
+	go func() {
+		grpcServer.GracefulStop()
+		close(grpcStopped)
+	}()
+	select {
+	case <-grpcStopped:
+	case <-time.After(3 * time.Second):
+		grpcServer.Stop()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := server.Shutdown(ctx); err != nil {
+		// Long-lived SSE command streams keep connections busy; close them.
+		_ = server.Close()
+	}
+	logger.Info("Server stopped")
 }
 
 // httpErrorLogFilter is the writer behind the HTTPS server's ErrorLog. It drops

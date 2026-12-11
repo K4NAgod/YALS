@@ -8,6 +8,7 @@
 set -e
 
 AGENT_DIR="/etc/yals"
+AGENT_ENV_FILE="$AGENT_DIR/agent.env"
 AGENT_BIN="/usr/bin/yals_agent"
 REPO_URL="${YALS_REPO_URL:-https://github.com/K4NAgod/YALS.git}"
 REPO_REF="${YALS_REPO_REF:-main}"
@@ -127,6 +128,9 @@ build_and_install() {
 
 write_service() {
   mkdir -p "$AGENT_DIR"
+  # 令牌写入仅 root 可读的环境文件，避免出现在进程列表 (ps) 与 unit 文件中
+  ( umask 077 && printf 'YALS_AGENT_TOKEN=%s\n' "$AGENT_TOKEN" > "$AGENT_ENV_FILE" )
+  chmod 600 "$AGENT_ENV_FILE"
   cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=YALS Agent
@@ -134,7 +138,10 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=$AGENT_BIN -s $SERVER_HOST -p $SERVER_PORT -u $AGENT_UUID -t $AGENT_TOKEN
+EnvironmentFile=$AGENT_ENV_FILE
+ExecStart=$AGENT_BIN -s $SERVER_HOST -p $SERVER_PORT -u $AGENT_UUID
+NoNewPrivileges=true
+PrivateTmp=true
 Restart=always
 RestartSec=5s
 User=root

@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { CustomConfig } from '../hooks/useCustomConfig';
 import { useYalsClient } from '../hooks/useYalsClient';
+import { usePolling } from '../hooks/usePolling';
 import { StatusItem } from '../types/yals';
 import { PageHeader } from '../components/PageHeader';
 import { PageFooter } from '../components/PageFooter';
@@ -79,33 +80,28 @@ export function StatusPage({ config }: StatusPageProps) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    let cancelled = false;
-    const load = () => {
-      fetchStatus()
-        .then((data) => {
-          if (!cancelled) {
-            setItems(data);
-            setError(null);
-            setLoading(false);
-          }
-        })
-        .catch((e) => {
-          // Keep the last good data on a transient poll failure so the page
-          // doesn't flicker back to an empty/error state mid-refresh.
-          if (!cancelled) {
-            setError(getErrorMessage(e));
-            setLoading(false);
-          }
-        });
-    };
-    load();
-    const id = setInterval(load, 5000);
-    return () => {
-      cancelled = true;
-      clearInterval(id);
-    };
+  const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
+
+  const load = useCallback(() => {
+    fetchStatus()
+      .then((data) => {
+        setItems(data);
+        setError(null);
+        setLoading(false);
+        setUpdatedAt(new Date());
+      })
+      .catch((e) => {
+        // Keep the last good data on a transient poll failure so the page
+        // doesn't flicker back to an empty/error state mid-refresh.
+        setError(getErrorMessage(e));
+        setLoading(false);
+      });
   }, [fetchStatus]);
+
+  // Poll every 5s while the tab is visible; paused in background tabs.
+  usePolling(load, 5000);
+
+  const onlineCount = items.filter((item) => item.online).length;
 
   const showError = error && items.length === 0;
   const showEmpty = !loading && !error && items.length === 0;
@@ -116,7 +112,17 @@ export function StatusPage({ config }: StatusPageProps) {
       <PageHeader config={config} active="status" />
       <main className="main-content">
         <div className="container">
-          {showError && <div className="command-status error">{error}</div>}
+          <div className="page-toolbar">
+            <span className="text-sm u-text-muted">
+              {items.length > 0 ? `${onlineCount} of ${items.length} nodes online` : '\u00a0'}
+            </span>
+            {updatedAt && (
+              <span className="last-updated" title={updatedAt.toLocaleString()}>
+                {error ? 'Update failed · showing data from ' : 'Updated '}{updatedAt.toLocaleTimeString()}
+              </span>
+            )}
+          </div>
+          {showError && <div className="banner banner-error" role="alert">{error}</div>}
           {showEmpty && <p className="text-sm u-text-muted">No agents registered yet.</p>}
           <div className="status-grid">
             {showSkeletons

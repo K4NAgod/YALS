@@ -2,24 +2,15 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/png" href="" />
+    <link rel="icon" href="data:," />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
-    <title></title>
-    <script>
-      // Resolve the theme before first paint to avoid a flash of the wrong
-      // colors. Mode is 'light' | 'dark' | 'system' (default system).
-      (function () {
-        try {
-          var mode = localStorage.getItem('yals-theme') || 'system';
-          var dark = mode === 'dark' || (mode === 'system' &&
-            window.matchMedia('(prefers-color-scheme: dark)').matches);
-          document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-        } catch (e) {
-          document.documentElement.dataset.theme = 'light';
-        }
-      })();
-    </script>
+    <meta name="description" content="Network looking glass: run ping, traceroute and other diagnostics from distributed nodes." />
+    <title>Looking Glass</title>
+    <!-- Resolves the theme before first paint (no flash of the wrong colors).
+         Kept as an external file so the strict Content-Security-Policy does not
+         need to allow inline scripts. -->
+    <script src="/theme-init.js"></script>
   </head>
   <body>
     <div id="root"></div>

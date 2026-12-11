@@ -10,6 +10,7 @@ type Manager struct {
 	plugins        map[string]Plugin
 	activeCommands map[string]interface{}
 	commandsLock   sync.RWMutex
+	configMu       sync.RWMutex
 	config         *config.AgentConfig
 }
 
@@ -23,11 +24,15 @@ func NewManager() *Manager {
 
 // SetConfig sets the agent configuration for the manager
 func (m *Manager) SetConfig(cfg *config.AgentConfig) {
+	m.configMu.Lock()
 	m.config = cfg
+	m.configMu.Unlock()
 }
 
 // GetConfig returns the agent configuration
 func (m *Manager) GetConfig() *config.AgentConfig {
+	m.configMu.RLock()
+	defer m.configMu.RUnlock()
 	return m.config
 }
 
@@ -56,8 +61,11 @@ func GetRegisteredPlugins() []string {
 	return GetManager().ListPlugins()
 }
 
-// Global plugin manager instance
-var globalManager *Manager
+// Global plugin manager instance, built once on first use.
+var (
+	globalManager     *Manager
+	globalManagerOnce sync.Once
+)
 
 // Plugin registry for dynamic registration
 var agentPluginRegistry = make(map[string]func() Plugin)
@@ -74,11 +82,13 @@ func RegisterServerPlugin(name string, constructor func() Plugin) {
 }
 
 // GetManager returns the global plugin manager
+// It is safe for concurrent use: plugin registration (which happens in init
+// functions) must complete before the first call.
 func GetManager() *Manager {
-	if globalManager == nil {
+	globalManagerOnce.Do(func() {
 		globalManager = NewManager()
 		registerPlugins()
-	}
+	})
 	return globalManager
 }
 

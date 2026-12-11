@@ -3,6 +3,7 @@ package agent
 import (
 	"os/exec"
 	"sync"
+	"sync/atomic"
 
 	"YALS/internal/config"
 	"YALS/internal/plugin"
@@ -19,9 +20,12 @@ const targetPlaceholder = "{target}"
 
 // ActiveCommand represents an active command with its details
 type ActiveCommand struct {
-	Cmd         *exec.Cmd
+	Cmd         *exec.Cmd // nil for plugin commands
 	FullCommand string
 	CommandName string
+	// stopped is set when the server asks to stop the command, so its exit is
+	// not reported as a failure.
+	stopped atomic.Bool
 }
 
 // Client represents an agent client that connects to the server

@@ -2,7 +2,6 @@ package handler
 
 import (
 	"crypto/rand"
-	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -143,31 +142,45 @@ type AgentConfigResponse struct {
 	UpdatedAt string                      `json:"updated_at"`
 }
 
+// spaRoutes are the client-side routes; each is served the same index.html,
+// which dispatches on window.location.pathname. The .html aliases keep older
+// bookmarks working.
+var spaRoutes = map[string]bool{
+	"/": true, "/index": true, "/index.html": true,
+	"/control": true, "/control/": true, "/control.html": true,
+	"/status": true, "/status/": true, "/status.html": true,
+	"/probes": true, "/probes/": true, "/probes.html": true,
+}
+
 func (h *Handler) handleIndex(w http.ResponseWriter, r *http.Request) {
-	switch r.URL.Path {
-	case "/", "/index", "/index.html",
-		"/control", "/control/", "/control.html",
-		"/status", "/status/", "/status.html",
-		"/probes", "/probes/", "/probes.html":
-		// Single-page app: every client-side route is served the same
-		// index.html, which dispatches on window.location.pathname.
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if spaRoutes[r.URL.Path] {
+		// index.html references hashed assets, so it must always be revalidated
+		// to pick up a new build.
+		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeFile(w, r, filepath.Join(h.webDir, "index.html"))
 		return
-	default:
-		filePath := filepath.Join(h.webDir, r.URL.Path[1:])
-		if _, err := http.Dir(h.webDir).Open(r.URL.Path[1:]); err == nil {
-			http.ServeFile(w, r, filePath)
-			return
-		}
-
-		accept := r.Header.Get("Accept")
-		if accept != "" && !strings.Contains(accept, "text/html") && !strings.Contains(accept, "application/xhtml+xml") {
-			http.ServeFile(w, r, filepath.Join(h.webDir, "index.html"))
-			return
-		}
-
-		http.NotFound(w, r)
 	}
+
+	// Any other path must be an existing regular file under webDir (custom
+	// config, images, favicon...). http.Dir rejects ".." traversal; directories
+	// are not listed.
+	name := strings.TrimPrefix(r.URL.Path, "/")
+	if f, err := (noDirFS{http.Dir(h.webDir)}).Open("/" + name); err == nil {
+		_ = f.Close()
+		if strings.HasPrefix(name, "custom/") {
+			// Operator-editable branding; let edits show up promptly.
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		http.ServeFile(w, r, filepath.Join(h.webDir, filepath.FromSlash(name)))
+		return
+	}
+
+	http.NotFound(w, r)
 }
 
 // getRealIP returns the client IP. Proxy headers (X-Real-IP / X-Forwarded-For)
@@ -176,15 +189,19 @@ func (h *Handler) handleIndex(w http.ResponseWriter, r *http.Request) {
 // rate limiting. Without that flag we fall back to the connection's RemoteAddr.
 func (h *Handler) getRealIP(r *http.Request) string {
 	if cfg := config.GetConfig(); cfg != nil && cfg.Server.TrustProxyHeaders {
-		if ip := strings.TrimSpace(r.Header.Get("X-Real-IP")); ip != "" {
+		if ip := parseIP(r.Header.Get("X-Real-IP")); ip != "" {
 			return ip
 		}
-		forwarded := r.Header.Get("X-Forwarded-For")
-		if forwarded != "" {
-			if idx := strings.Index(forwarded, ","); idx != -1 {
-				return strings.TrimSpace(forwarded[:idx])
+		// Use the right-most valid entry: it is the address the trusted proxy
+		// itself observed. Left-most entries are supplied by the client and can
+		// be forged to dodge per-IP rate limiting.
+		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
+			parts := strings.Split(forwarded, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if ip := parseIP(parts[i]); ip != "" {
+					return ip
+				}
 			}
-			return strings.TrimSpace(forwarded)
 		}
 	}
 
@@ -193,6 +210,15 @@ func (h *Handler) getRealIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// parseIP returns the canonical form of s if it is an IP address, else "".
+func parseIP(s string) string {
+	ip := net.ParseIP(strings.TrimSpace(s))
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
 }
 
 // generateCommandID builds the stable identifier for one command execution. The
@@ -205,43 +231,49 @@ func (h *Handler) generateCommandID(command, target, agentName, sessionID string
 	return fmt.Sprintf("%s-%s-%s-%s", command, target, agentName, sessionID)
 }
 
-func (h *Handler) setActiveCommand(commandID string, stopChan chan bool) {
+// claimActiveCommand registers a running command under commandID. It fails when
+// the id is already running (e.g. a duplicated browser tab shares the session id
+// and fires the same command), since two executions under one id would steal
+// each other's output and stop signal.
+func (h *Handler) claimActiveCommand(commandID string) (chan struct{}, bool) {
 	h.commandsLock.Lock()
-	h.activeCommands[commandID] = stopChan
+	defer h.commandsLock.Unlock()
+	if _, exists := h.activeCommands[commandID]; exists {
+		return nil, false
+	}
+	stop := make(chan struct{})
+	h.activeCommands[commandID] = stop
+	return stop, true
+}
+
+// releaseActiveCommand forgets commandID if it still maps to stop.
+func (h *Handler) releaseActiveCommand(commandID string, stop chan struct{}) {
+	h.commandsLock.Lock()
+	if cur, ok := h.activeCommands[commandID]; ok && cur == stop {
+		delete(h.activeCommands, commandID)
+	}
 	h.commandsLock.Unlock()
 }
 
-func (h *Handler) removeActiveCommand(commandID string) {
-	h.commandsLock.Lock()
-	delete(h.activeCommands, commandID)
-	h.commandsLock.Unlock()
-}
-
+// stopActiveCommand signals the running command to stop. The entry stays until
+// the executing request releases it, so a second stop is a harmless no-op.
 func (h *Handler) stopActiveCommand(commandID string) bool {
 	h.commandsLock.Lock()
 	defer h.commandsLock.Unlock()
-
-	if stopChan, exists := h.activeCommands[commandID]; exists {
-		close(stopChan)
-		delete(h.activeCommands, commandID)
-		return true
+	stop, exists := h.activeCommands[commandID]
+	if !exists {
+		return false
 	}
-	return false
+	select {
+	case <-stop:
+	default:
+		close(stop)
+	}
+	return true
 }
 
 func (h *Handler) getCommandConfig(agentName, commandName string) (config.CommandInfo, bool) {
-	agents := h.agentManager.GetAgents()
-	for _, a := range agents {
-		if a["name"] == agentName {
-			agentCommands := h.agentManager.GetAgentCommands(agentName)
-			for _, cmd := range agentCommands {
-				if cmd.Name == commandName {
-					return h.agentManager.GetCommandConfigInternal(agentName, commandName)
-				}
-			}
-		}
-	}
-	return config.CommandInfo{}, false
+	return h.agentManager.GetCommandConfigInternal(agentName, commandName)
 }
 
 func (h *Handler) setNoCacheHeaders(w http.ResponseWriter) {
@@ -249,9 +281,6 @@ func (h *Handler) setNoCacheHeaders(w http.ResponseWriter) {
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Expires", "0")
 	w.Header().Set("X-Accel-Buffering", "no")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("X-XSS-Protection", "1; mode=block")
 }
 
 // GenerateRandomString returns a cryptographically secure random string of the
@@ -335,17 +364,35 @@ func (h *Handler) handleControlLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	cfg := config.GetConfig()
+	if cfg == nil || cfg.Server.Password == "" {
+		// An empty configured password would otherwise match an empty guess and
+		// hand out admin sessions to anyone.
+		http.Error(w, "Control panel is disabled: no password is configured on the server", http.StatusServiceUnavailable)
+		return
+	}
+
+	clientIP := h.getRealIP(r)
+	if locked, wait := h.loginLimiter.blocked(clientIP); locked {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(wait.Seconds())+1))
+		http.Error(w, fmt.Sprintf("Too many failed attempts. Try again in %d minutes.", int(wait.Minutes())+1), http.StatusTooManyRequests)
+		return
+	}
+
+	limitBody(w, r, maxSmallBodyBytes)
 	var req ControlLoginRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
 
-	cfg := config.GetConfig()
-	if subtle.ConstantTimeCompare([]byte(req.Password), []byte(cfg.Server.Password)) != 1 {
+	if !passwordsEqual(req.Password, cfg.Server.Password) {
+		h.loginLimiter.fail(clientIP)
+		logger.Warnf("Failed control panel login from %s", clientIP)
 		http.Error(w, "Invalid password", http.StatusUnauthorized)
 		return
 	}
+	h.loginLimiter.success(clientIP)
 
 	token, err := GenerateRandomString(32)
 	if err != nil {
@@ -376,6 +423,21 @@ func (h *Handler) handleControlSession(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(ControlSessionResponse{Authenticated: true, Token: token})
 }
 
+// handleControlLogout invalidates the caller's control session server-side, so a
+// token copied from the browser stops working once the operator signs out.
+func (h *Handler) handleControlLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if token := h.getControlToken(r); token != "" {
+		h.controlSessions.Delete(token)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	h.setNoCacheHeaders(w)
+	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+}
+
 func (h *Handler) handleControlRuntime(w http.ResponseWriter, r *http.Request) {
 	if !h.requireControlAuth(w, r) {
 		return
@@ -394,9 +456,14 @@ func (h *Handler) handleControlRuntime(w http.ResponseWriter, r *http.Request) {
 		h.setNoCacheHeaders(w)
 		_ = json.NewEncoder(w).Encode(response)
 	case http.MethodPut:
+		limitBody(w, r, maxSmallBodyBytes)
 		var payload RuntimeSettingsPayload
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			http.Error(w, "Invalid request body", http.StatusBadRequest)
+			return
+		}
+		if err := validateRuntimePayload(payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		settings := config.RuntimeSettings{}
@@ -423,6 +490,25 @@ func (h *Handler) handleControlRuntime(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+// validateRuntimePayload rejects out-of-range runtime settings instead of letting
+// them silently fall back to defaults (or, for keepalive, configure a server that
+// pings agents every second).
+func validateRuntimePayload(p RuntimeSettingsPayload) error {
+	if p.GRPC.PingInterval < 5 || p.GRPC.PingInterval > 3600 {
+		return fmt.Errorf("keepalive ping interval must be between 5 and 3600 seconds")
+	}
+	if p.GRPC.PongWait < 1 || p.GRPC.PongWait > 3600 {
+		return fmt.Errorf("keepalive timeout must be between 1 and 3600 seconds")
+	}
+	if p.RateLimit.MaxCommands < 1 || p.RateLimit.MaxCommands > 10000 {
+		return fmt.Errorf("rate limit max commands must be between 1 and 10000")
+	}
+	if p.RateLimit.TimeWindow < 1 || p.RateLimit.TimeWindow > 86400 {
+		return fmt.Errorf("rate limit window must be between 1 and 86400 seconds")
+	}
+	return nil
 }
 
 // PluginInfo describes a built-in agent plugin and whether it forces (overrides)
@@ -495,6 +581,7 @@ func (h *Handler) handleControlAgentsOrder(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	limitBody(w, r, maxControlBodyBytes)
 	var payload struct {
 		Order []string `json:"order"`
 	}
@@ -508,6 +595,7 @@ func (h *Handler) handleControlAgentsOrder(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	h.setNoCacheHeaders(w)
 	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 }
 
@@ -517,7 +605,7 @@ func (h *Handler) handleControlAgentByUUID(w http.ResponseWriter, r *http.Reques
 	}
 
 	uuidValue := strings.TrimPrefix(r.URL.Path, "/api/control/agents/")
-	if uuidValue == "" {
+	if uuidValue == "" || strings.Contains(uuidValue, "/") {
 		http.NotFound(w, r)
 		return
 	}
@@ -559,8 +647,14 @@ func validateAgentPayload(payload AgentConfigPayload) error {
 	if strings.TrimSpace(payload.Name) == "" {
 		return fmt.Errorf("agent name is required")
 	}
+	if len(payload.Name) > 64 || len(payload.Group) > 64 {
+		return fmt.Errorf("agent name and group must be at most 64 characters")
+	}
 	if len(payload.Commands) == 0 {
 		return fmt.Errorf("at least one command is required")
+	}
+	if len(payload.Commands) > 100 {
+		return fmt.Errorf("at most 100 commands are allowed")
 	}
 
 	seen := make(map[string]bool, len(payload.Commands))
@@ -573,6 +667,12 @@ func validateAgentPayload(payload AgentConfigPayload) error {
 			return fmt.Errorf("duplicate command name: %q", name)
 		}
 		seen[name] = true
+		if strings.ContainsAny(name, " \t\r\n") || len(name) > 64 {
+			return fmt.Errorf("command %q: name must be a single word of at most 64 characters", name)
+		}
+		if strings.ContainsAny(cmd.Template, "\r\n") {
+			return fmt.Errorf("command %q: template must be a single line", name)
+		}
 
 		template := strings.TrimSpace(cmd.Template)
 		usePlugin := strings.TrimSpace(cmd.UsePlugin)
@@ -588,7 +688,22 @@ func validateAgentPayload(payload AgentConfigPayload) error {
 	return nil
 }
 
+// ensureUniqueAgentName rejects a name already used by a different agent. Agents
+// are addressed by name throughout the looking glass, so two agents sharing a
+// name would make one of them unreachable and misroute commands.
+func (h *Handler) ensureUniqueAgentName(name, selfUUID string) error {
+	existing, err := h.store.GetAgentByName(strings.TrimSpace(name))
+	if err == nil && existing.UUID != selfUUID {
+		return fmt.Errorf("an agent named %q already exists", strings.TrimSpace(name))
+	}
+	if err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("check agent name: %w", err)
+	}
+	return nil
+}
+
 func (h *Handler) handleControlCreateAgent(w http.ResponseWriter, r *http.Request) {
+	limitBody(w, r, maxControlBodyBytes)
 	var payload AgentConfigPayload
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
@@ -597,6 +712,10 @@ func (h *Handler) handleControlCreateAgent(w http.ResponseWriter, r *http.Reques
 
 	if err := validateAgentPayload(payload); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := h.ensureUniqueAgentName(payload.Name, ""); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
 
@@ -626,11 +745,13 @@ func (h *Handler) handleControlCreateAgent(w http.ResponseWriter, r *http.Reques
 	h.syncStoredAgent(*record)
 	_ = h.agentManager.ReloadAgent(record.UUID)
 	w.Header().Set("Content-Type", "application/json")
+	h.setNoCacheHeaders(w)
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(agentRecordToResponse(*record))
 }
 
 func (h *Handler) handleControlUpdateAgent(w http.ResponseWriter, r *http.Request, uuidValue string) {
+	limitBody(w, r, maxControlBodyBytes)
 	var payload AgentConfigPayload
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
@@ -639,6 +760,20 @@ func (h *Handler) handleControlUpdateAgent(w http.ResponseWriter, r *http.Reques
 
 	if err := validateAgentPayload(payload); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	// Updates must target an existing agent; PUT must not mint new agents with
+	// caller-chosen UUIDs.
+	if _, err := h.store.GetAgentByUUID(uuidValue); err != nil {
+		if err == sql.ErrNoRows {
+			http.Error(w, "Agent not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	if err := h.ensureUniqueAgentName(payload.Name, uuidValue); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
 
@@ -673,6 +808,7 @@ func (h *Handler) handleControlDeleteAgent(w http.ResponseWriter, uuidValue stri
 
 	_ = h.agentManager.DisconnectAgent(uuidValue)
 	_ = h.store.DeleteAgentMetrics(uuidValue)
+	_ = h.store.DeleteAgentProbeResults(uuidValue)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"success": true})

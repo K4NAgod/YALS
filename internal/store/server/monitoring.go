@@ -81,6 +81,14 @@ func (s *Store) DeleteAgentMetrics(uuid string) error {
 	return err
 }
 
+// DeleteAgentProbeResults removes a deleted agent's probe history, which would
+// otherwise linger until retention pruning and resurface if a new agent reused
+// the same name.
+func (s *Store) DeleteAgentProbeResults(uuid string) error {
+	_, err := s.dbW.Exec(`DELETE FROM probe_results WHERE agent_uuid = ?`, strings.TrimSpace(uuid))
+	return err
+}
+
 // ProbeResultRow is one (agent, target) probe-cycle result.
 type ProbeResultRow struct {
 	AgentUUID  string

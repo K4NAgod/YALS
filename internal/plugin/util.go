@@ -8,18 +8,6 @@ import (
 
 // GetPluginDescription returns the description for a plugin from configuration
 func (m *Manager) GetPluginDescription(pluginName string) string {
-	if m.config == nil {
-		if plugin, exists := m.plugins[pluginName]; exists {
-			return plugin.GetDescription()
-		}
-		return ""
-	}
-
-	for _, cmdTemplate := range m.config.Commands {
-		if cmdTemplate.UsePlugin == pluginName {
-		}
-	}
-
 	if plugin, exists := m.plugins[pluginName]; exists {
 		return plugin.GetDescription()
 	}
@@ -139,7 +127,7 @@ func StopPluginCommand(commandID string) bool {
 	if cmd, exists := manager.activeCommands[commandID]; exists {
 		if cmd != nil {
 			if c, ok := cmd.(*exec.Cmd); ok && c.Process != nil {
-				c.Process.Kill()
+				_ = c.Process.Kill()
 			}
 		}
 		delete(manager.activeCommands, commandID)

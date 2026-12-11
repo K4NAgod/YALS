@@ -7,7 +7,7 @@ export function AppWrapper() {
 
   useEffect(() => {
     // Dynamically set page title
-    document.title = config.pageTitle;
+    if (config.pageTitle) document.title = config.pageTitle;
 
     // Dynamically set favicon (only when a path is configured; setting an empty
     // href would make the browser re-request the page itself as the icon).
@@ -17,18 +17,12 @@ export function AppWrapper() {
     }
   }, [config]);
 
-  // Show loading state while config is being fetched
+  // Show a theme-aware loading state while config is being fetched (the
+  // pre-paint script has already set <html data-theme>).
   if (isLoading) {
     return (
-      <div style={{
-        display: 'flex',
-        justifyContent: 'center',
-        alignItems: 'center',
-        height: '100vh',
-        backgroundColor: '#ffffff',
-        color: '#000000'
-      }}>
-        <div>Loading...</div>
+      <div className="app-container items-center justify-center" role="status" aria-live="polite">
+        <div className="u-text-muted text-sm">Loading…</div>
       </div>
     );
   }

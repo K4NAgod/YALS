@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ProbeSeriesPoint } from '../types/yals';
 
 interface LatencyChartProps {
@@ -13,6 +13,33 @@ function fmtTime(ts: number): string {
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
   return `${hh}:${mm}`;
+}
+
+function fmtDateTime(ts: number): string {
+  return new Date(ts * 1000).toLocaleString(undefined, {
+    month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit'
+  });
+}
+
+// nearestIndex finds the sample closest in time to ts (points are sorted by ts).
+function nearestIndex(points: ProbeSeriesPoint[], ts: number): number | null {
+  if (points.length === 0) return null;
+  let lo = 0;
+  let hi = points.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].ts < ts) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo > 0 && Math.abs(points[lo - 1].ts - ts) <= Math.abs(points[lo].ts - ts)) return lo - 1;
+  return lo;
+}
+
+// Keep the tooltip inside the chart: anchor it left or right of the cursor.
+function tooltipStyle(x: number, width: number): React.CSSProperties {
+  return x > width / 2
+    ? { right: Math.max(width - x + 10, 4) }
+    : { left: x + 10 };
 }
 
 function fmtMs(v: number, range: number): string {
@@ -39,6 +66,8 @@ export function LatencyChart({ points, name }: LatencyChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const gradId = useId();
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const hoverPoint = hoverIdx !== null ? points[hoverIdx] : undefined;
 
   const hue = useMemo(() => hueFromString(name), [name]);
   const lineColor = `hsl(${hue} 70% 42%)`;
@@ -150,7 +179,10 @@ export function LatencyChart({ points, name }: LatencyChartProps) {
     // X positions of lost cycles (recv === 0), for the packet-loss markers.
     const lossXs = points.filter((p) => p.recv === 0).map((p) => xOf(p.ts));
 
-    return { plotL, plotR, plotT, plotB, segments, yTicks, xTicks, ySpan, lossXs, xOf, yOf };
+    // Inverse of xOf, for mapping the pointer position back to a timestamp.
+    const tsOf = (x: number) => tsMin + ((x - plotL) / plotW) * tsSpan;
+
+    return { plotL, plotR, plotT, plotB, segments, yTicks, xTicks, ySpan, lossXs, xOf, yOf, tsOf };
   }, [stats, width, points, HEIGHT, M_TOP, M_RIGHT, M_BOTTOM, M_LEFT, Y_TICKS, X_TICKS]);
 
   return (
@@ -171,7 +203,7 @@ export function LatencyChart({ points, name }: LatencyChartProps) {
           {/* horizontal gridlines + latency (y) axis labels */}
           {chart.yTicks.map((t, i) => (
             <g key={`y${i}`}>
-              <line x1={chart.plotL} y1={t.y} x2={chart.plotR} y2={t.y} stroke="#f3f4f6" strokeWidth={1} />
+              <line x1={chart.plotL} y1={t.y} x2={chart.plotR} y2={t.y} className="latency-chart-grid" strokeWidth={1} />
               <text x={chart.plotL - 6} y={t.y} textAnchor="end" dominantBaseline="middle" className="latency-chart-axis-label">
                 {fmtMs(t.v, chart.ySpan)}
               </text>
@@ -181,7 +213,7 @@ export function LatencyChart({ points, name }: LatencyChartProps) {
           {/* time (x) axis labels + ticks */}
           {chart.xTicks.map((t, i) => (
             <g key={`x${i}`}>
-              <line x1={t.x} y1={chart.plotB} x2={t.x} y2={chart.plotB + 4} stroke="#d1d5db" strokeWidth={1} />
+              <line x1={t.x} y1={chart.plotB} x2={t.x} y2={chart.plotB + 4} className="latency-chart-axis" strokeWidth={1} />
               <text x={t.x} y={chart.plotB + X_LABEL_DY} textAnchor="middle" className="latency-chart-axis-label">
                 {fmtTime(t.ts)}
               </text>
@@ -194,16 +226,16 @@ export function LatencyChart({ points, name }: LatencyChartProps) {
           ))}
 
           {/* axes (drawn over the area's bottom edge) */}
-          <line x1={chart.plotL} y1={chart.plotT} x2={chart.plotL} y2={chart.plotB} stroke="#e5e7eb" strokeWidth={1} />
-          <line x1={chart.plotL} y1={chart.plotB} x2={chart.plotR} y2={chart.plotB} stroke="#e5e7eb" strokeWidth={1} />
+          <line x1={chart.plotL} y1={chart.plotT} x2={chart.plotL} y2={chart.plotB} className="latency-chart-axis" strokeWidth={1} />
+          <line x1={chart.plotL} y1={chart.plotB} x2={chart.plotR} y2={chart.plotB} className="latency-chart-axis" strokeWidth={1} />
 
           {/* packet-loss markers: a faint red band at each lost cycle's time, plus
               a solid red tick on the time axis. */}
           {chart.lossXs.map((x, i) => (
-            <line key={`loss${i}`} x1={x} y1={chart.plotT} x2={x} y2={chart.plotB} stroke="#fca5a5" strokeWidth={1} />
+            <line key={`loss${i}`} x1={x} y1={chart.plotT} x2={x} y2={chart.plotB} stroke="var(--danger)" strokeOpacity={0.35} strokeWidth={1} />
           ))}
           {chart.lossXs.map((x, i) => (
-            <circle key={`lossd${i}`} cx={x} cy={chart.plotB} r={2.5} fill="#ef4444" />
+            <circle key={`lossd${i}`} cx={x} cy={chart.plotB} r={2.5} fill="var(--danger)" />
           ))}
 
           {/* latency line */}
@@ -211,12 +243,48 @@ export function LatencyChart({ points, name }: LatencyChartProps) {
             <polyline key={`line${i}`} points={s.line} fill="none" stroke={lineColor} strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" />
           ))}
 
+          {/* hover readout */}
+          {hoverPoint && (
+            <g pointerEvents="none">
+              <line x1={chart.xOf(hoverPoint.ts)} y1={chart.plotT} x2={chart.xOf(hoverPoint.ts)} y2={chart.plotB} className="latency-chart-hover-line" strokeWidth={1} />
+              {hoverPoint.recv > 0 && (
+                <circle cx={chart.xOf(hoverPoint.ts)} cy={chart.yOf(hoverPoint.latency_ms)} r={3.5} fill={lineColor} stroke="var(--surface)" strokeWidth={1.5} />
+              )}
+            </g>
+          )}
+
+          {/* transparent hit area for pointer tracking */}
+          <rect
+            x={chart.plotL}
+            y={chart.plotT}
+            width={Math.max(chart.plotR - chart.plotL, 0)}
+            height={Math.max(chart.plotB - chart.plotT, 0)}
+            fill="transparent"
+            onPointerMove={(e) => {
+              const rect = (e.currentTarget.ownerSVGElement as SVGSVGElement).getBoundingClientRect();
+              setHoverIdx(nearestIndex(points, chart.tsOf(e.clientX - rect.left)));
+            }}
+            onPointerLeave={() => setHoverIdx(null)}
+          />
+
           {/* point dots when sparse, so a single / few samples are visible */}
           {stats.valid.length <= 50 && stats.valid.map((p, i) => (
             <circle key={`d${i}`} cx={chart.xOf(p.ts)} cy={chart.yOf(p.latency_ms)} r={2} fill={lineColor} />
           ))}
         </svg>
       ) : null}
+
+      {chart && hoverPoint && (
+        <div
+          className="latency-chart-tooltip"
+          style={tooltipStyle(chart.xOf(hoverPoint.ts), width)}
+        >
+          <div className="muted">{fmtDateTime(hoverPoint.ts)}</div>
+          {hoverPoint.recv > 0
+            ? <div><strong>{hoverPoint.latency_ms.toFixed(1)} ms</strong></div>
+            : <div className="lost">Lost</div>}
+        </div>
+      )}
 
       {stats && (
         <div className="latency-chart-caption">

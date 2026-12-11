@@ -1,7 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Plus, Save, Trash2, Shield, Server, Settings, ChevronUp, ChevronDown, LogOut, Pencil, X, Activity, Home, Download, Copy, Check, Menu, Sun, Moon } from 'lucide-react';
 import { useTheme } from '../hooks/useTheme';
-import { useYalsClient } from '../hooks/useYalsClient';
+import { SessionExpiredError, useYalsClient } from '../hooks/useYalsClient';
+import { usePolling } from '../hooks/usePolling';
+import { copyToClipboard } from '../utils/clipboard';
 import { AgentCommand, AgentConfigPayload, AgentConfigRecord, RuntimeSettings, ProbeTarget } from '../types/yals';
 import { getErrorMessage } from '../utils/error';
 
@@ -70,32 +72,6 @@ function buildInstallCommand(uuid: string, token: string): string {
   return `curl -fsSL https://raw.githubusercontent.com/K4NAgod/YALS/refs/heads/main/install_agent.sh | sudo bash -s -- --server-host ${host} --server-port ${port} --uuid ${uuid} --token ${token}`;
 }
 
-// copyToClipboard copies text using the async Clipboard API, falling back to a
-// hidden textarea + execCommand for non-secure contexts / older browsers.
-async function copyToClipboard(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // fall through to the legacy path
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 export function ControlPanel() {
   const {
     isControlAuthenticated,
@@ -120,6 +96,8 @@ export function ControlPanel() {
   const { resolved: themeResolved, toggle: toggleTheme } = useTheme();
 
   const [controlPassword, setControlPassword] = useState('');
+  const [loggingIn, setLoggingIn] = useState(false);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [controlError, setControlError] = useState<string | null>(null);
   const [controlMessage, setControlMessage] = useState<string | null>(null);
   const [editingAgent, setEditingAgent] = useState<AgentConfigPayload>(createEmptyAgent());
@@ -139,19 +117,30 @@ export function ControlPanel() {
     setLocalAgents(managedAgents);
   }, [managedAgents]);
 
+  // reportError surfaces a failed control-plane call. An expired session has
+  // already returned the UI to the login screen; explain why there.
+  const reportError = useCallback((error: unknown, fallback: string) => {
+    if (error instanceof SessionExpiredError) {
+      setSessionNotice(error.message);
+      return;
+    }
+    console.error(error);
+    setControlMessage(null);
+    setControlError(getErrorMessage(error) || fallback);
+  }, []);
+
+  // Refresh online/offline badges while the agents table is visible.
+  usePolling(() => {
+    fetchAgentStatuses().catch(() => {});
+  }, 15000, isControlAuthenticated && controlView === 'agents', false);
+
   // Single place that loads control-plane data once the session is
   // authenticated. editingRuntime is kept in sync from runtimeSettings by the
   // effect below, so it is intentionally not set here.
   useEffect(() => {
     if (!isControlAuthenticated) return;
-    listManagedAgents().catch((error) => {
-      console.error(error);
-      setControlError('Failed to load agent records');
-    });
-    listPlugins().catch((error) => {
-      console.error(error);
-      setControlError('Failed to load plugin list');
-    });
+    listManagedAgents().catch((error) => reportError(error, 'Failed to load agent records'));
+    listPlugins().catch((error) => reportError(error, 'Failed to load plugin list'));
     // Best-effort: live online status for the table. Failure is non-fatal.
     fetchAgentStatuses().catch((error) => console.error(error));
     fetchProbeTargets()
@@ -159,12 +148,11 @@ export function ControlPanel() {
         setEditingTargets(cfg.targets || []);
         setEditingInterval(cfg.interval_sec || 60);
       })
-      .catch((error) => console.error(error));
-    fetchRuntimeSettings().catch((error) => {
-      console.error(error);
-      setControlError('Failed to load runtime settings');
-    });
-  }, [fetchAgentStatuses, fetchProbeTargets, fetchRuntimeSettings, isControlAuthenticated, listManagedAgents, listPlugins]);
+      .catch((error) => reportError(error, 'Failed to load probe targets'));
+    fetchRuntimeSettings().catch((error) => reportError(error, 'Failed to load runtime settings'));
+    // Load once per sign-in; the fetchers are stable for a given session.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isControlAuthenticated]);
 
   useEffect(() => {
     setEditingRuntime(runtimeSettings);
@@ -177,14 +165,21 @@ export function ControlPanel() {
     }
   };
 
-  const handleControlLogin = async () => {
+  const handleControlLogin = async (event?: React.FormEvent) => {
+    event?.preventDefault();
+    if (loggingIn || !controlPassword) return;
+    setLoggingIn(true);
     try {
       setControlError(null);
+      setSessionNotice(null);
       // loginControl flips isControlAuthenticated; the load effect above then
       // fetches the agents and runtime settings, so we don't fetch them here.
       await loginControl(controlPassword);
+      setControlPassword('');
     } catch (error: unknown) {
       setControlError(getErrorMessage(error) || 'Control panel login failed');
+    } finally {
+      setLoggingIn(false);
     }
   };
 
@@ -195,7 +190,7 @@ export function ControlPanel() {
       setEditingRuntime(saved);
       setControlMessage('Runtime settings saved. Rate-limit changes apply immediately; gRPC keepalive changes take effect after a server restart.');
     } catch (error: unknown) {
-      setControlError(getErrorMessage(error) || 'Failed to save runtime settings');
+      reportError(error, 'Failed to save runtime settings');
     }
   };
 
@@ -205,6 +200,11 @@ export function ControlPanel() {
     setEditingTargets((prev) => prev.map((t, i) => (i === index ? { ...t, ...patch } : t)));
 
   const handleSaveTargets = async () => {
+    if (!Number.isFinite(editingInterval) || editingInterval < 10 || editingInterval > 3600) {
+      setControlMessage(null);
+      setControlError('Probe interval must be between 10 and 3600 seconds');
+      return;
+    }
     const names = new Set<string>();
     for (const t of editingTargets) {
       const name = t.name.trim();
@@ -237,7 +237,7 @@ export function ControlPanel() {
       setEditingInterval(saved.interval_sec || 60);
       setControlMessage('Probe targets saved and pushed to agents');
     } catch (error: unknown) {
-      setControlError(getErrorMessage(error) || 'Failed to save probe targets');
+      reportError(error, 'Failed to save probe targets');
     }
   };
 
@@ -329,11 +329,23 @@ export function ControlPanel() {
     setDrawerOpen(true);
   };
 
-  const closeDrawer = () => {
+  const closeDrawer = useCallback(() => {
     setDrawerOpen(false);
     setControlMessage(null);
     setControlError(null);
-  };
+  }, []);
+
+  // Escape closes the drawer; focus moves into it when it opens.
+  const drawerRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!drawerOpen) return;
+    drawerRef.current?.querySelector<HTMLInputElement>('input')?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeDrawer();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [drawerOpen, closeDrawer]);
 
   const handleSaveAgent = async () => {
     if (savingAgent) return; // guard against double-submit from rapid clicks
@@ -365,7 +377,7 @@ export function ControlPanel() {
       });
       setControlMessage('Agent saved. Use the Install Command below to deploy it.');
     } catch (error: unknown) {
-      setControlError(getErrorMessage(error) || 'Failed to save agent');
+      reportError(error, 'Failed to save agent');
     } finally {
       setSavingAgent(false);
     }
@@ -384,19 +396,33 @@ export function ControlPanel() {
     next.splice(targetIndex, 0, moved);
     setLocalAgents(next);
     setDragIndex(null);
-    saveAgentOrder(next.map((a) => a.uuid)).catch((error) => setControlError(getErrorMessage(error)));
+    saveAgentOrder(next.map((a) => a.uuid)).catch((error) => {
+      // Roll back the optimistic reorder.
+      setLocalAgents(managedAgents);
+      reportError(error, 'Failed to save order');
+    });
   };
 
-  const handleDeleteAgent = async (uuid?: string) => {
+  const handleDeleteAgent = async (uuid?: string, name?: string) => {
     if (!uuid) return;
+    const label = name ? `"${name}"` : 'this agent';
+    if (!window.confirm(`Delete ${label}? The agent will be disconnected and its metrics and probe history removed. This cannot be undone.`)) {
+      return;
+    }
     try {
       setControlError(null);
       await deleteManagedAgent(uuid); // already refreshes the agent list
       setEditingAgent(createEmptyAgent());
       setDrawerOpen(false);
     } catch (error: unknown) {
-      setControlError(getErrorMessage(error) || 'Failed to delete agent');
+      reportError(error, 'Failed to delete agent');
     }
+  };
+
+  const removeTargetConfirmed = (index: number) => {
+    const name = editingTargets[index]?.name?.trim();
+    if (name && !window.confirm(`Remove probe target "${name}"? Its history is deleted when you save.`)) return;
+    removeTarget(index);
   };
 
   if (!isControlAuthenticated) {
@@ -404,25 +430,35 @@ export function ControlPanel() {
       <div className="app-container">
         <main className="main-content">
           <div className="container">
-            <div className="u-surface shadow-sm border u-border rounded-md p-6 max-w-xl mx-auto mt-10">
-              <div className="flex items-center gap-2 mb-4">
-                <Shield className="w-5 h-5 u-text" />
-                <h2 className="text-lg font-semibold u-text">Control Panel Login</h2>
+            <form className="login-card" onSubmit={handleControlLogin}>
+              <div className="flex items-center justify-between gap-2 mb-5">
+                <div className="flex items-center gap-2">
+                  <Shield className="w-5 h-5 u-text" />
+                  <h2 className="text-lg font-semibold u-text">Control Panel</h2>
+                </div>
+                <button type="button" className="theme-toggle" onClick={toggleTheme} aria-label="Toggle theme" title="Toggle theme">
+                  {themeResolved === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+                </button>
               </div>
-              <FieldLabel>Control password</FieldLabel>
+              {sessionNotice && <div className="banner mb-3" role="status">{sessionNotice}</div>}
+              <label htmlFor="control-password" className="block text-sm font-medium u-text mb-1 text-left">Password</label>
               <input
+                id="control-password"
                 type="password"
                 value={controlPassword}
                 onChange={(event) => setControlPassword(event.target.value)}
-                onKeyDown={(event) => event.key === 'Enter' && handleControlLogin()}
                 className="command-target-input mb-3"
                 placeholder="Enter control password"
+                autoComplete="current-password"
+                autoFocus
+                required
               />
-              {controlError && <div className="command-status error mb-3">{controlError}</div>}
-              <button className="command-button primary" onClick={handleControlLogin}>
-                <Shield className="w-4 h-4" /> Sign In
+              {controlError && <div className="command-status error mb-3" role="alert">{controlError}</div>}
+              <button type="submit" className="command-button primary command-button-full-width" disabled={loggingIn || !controlPassword}>
+                <Shield className="w-4 h-4" /> {loggingIn ? 'Signing in…' : 'Sign In'}
               </button>
-            </div>
+              <a href="/" className="block text-center text-xs u-text-muted mt-4 hover:underline">← Back to Looking Glass</a>
+            </form>
           </div>
         </main>
       </div>
@@ -538,7 +574,7 @@ export function ControlPanel() {
                               <button type="button" className="control-icon-button" onClick={() => startEditAgent(record)}>
                                 <Pencil className="w-3.5 h-3.5" /> Edit
                               </button>
-                              <button type="button" className="control-icon-button danger" onClick={() => handleDeleteAgent(record.uuid)}>
+                              <button type="button" className="control-icon-button danger" onClick={() => handleDeleteAgent(record.uuid, record.name)}>
                                 <Trash2 className="w-3.5 h-3.5" /> Delete
                               </button>
                             </div>
@@ -561,9 +597,10 @@ export function ControlPanel() {
                   <input
                     className="command-target-input"
                     type="number"
-                    min="5"
+                    min="10"
+                    max="3600"
                     value={editingInterval}
-                    onChange={(e) => setEditingInterval(Number(e.target.value) || 60)}
+                    onChange={(e) => setEditingInterval(Number(e.target.value))}
                   />
                   <p className="text-xs u-text-muted mt-1">How often each agent probes every target (ICMP ping or TCP connect).</p>
                 </div>
@@ -616,7 +653,7 @@ export function ControlPanel() {
                           </td>
                           <td>
                             <div className="control-row-actions">
-                              <button type="button" className="control-icon-button danger" onClick={() => removeTarget(index)}>
+                              <button type="button" className="control-icon-button danger" onClick={() => removeTargetConfirmed(index)}>
                                 <Trash2 className="w-3.5 h-3.5" /> Remove
                               </button>
                             </div>
@@ -647,19 +684,19 @@ export function ControlPanel() {
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div>
                     <FieldLabel>Server Keepalive Ping Interval</FieldLabel>
-                    <input className="command-target-input" type="number" placeholder="30" value={editingRuntime.grpc.ping_interval} onChange={(e) => setEditingRuntime({ ...editingRuntime, grpc: { ...editingRuntime.grpc, ping_interval: Number(e.target.value) } })} />
+                    <input className="command-target-input" type="number" min="5" max="3600" placeholder="30" value={editingRuntime.grpc.ping_interval} onChange={(e) => setEditingRuntime({ ...editingRuntime, grpc: { ...editingRuntime.grpc, ping_interval: Number(e.target.value) } })} />
                   </div>
                   <div>
                     <FieldLabel>Server Keepalive Timeout</FieldLabel>
-                    <input className="command-target-input" type="number" placeholder="60" value={editingRuntime.grpc.pong_wait} onChange={(e) => setEditingRuntime({ ...editingRuntime, grpc: { ...editingRuntime.grpc, pong_wait: Number(e.target.value) } })} />
+                    <input className="command-target-input" type="number" min="1" max="3600" placeholder="60" value={editingRuntime.grpc.pong_wait} onChange={(e) => setEditingRuntime({ ...editingRuntime, grpc: { ...editingRuntime.grpc, pong_wait: Number(e.target.value) } })} />
                   </div>
                   <div>
                     <FieldLabel>Rate Limit Max Commands</FieldLabel>
-                    <input className="command-target-input" type="number" placeholder="10" value={editingRuntime.rate_limit.max_commands} onChange={(e) => setEditingRuntime({ ...editingRuntime, rate_limit: { ...editingRuntime.rate_limit, max_commands: Number(e.target.value) } })} />
+                    <input className="command-target-input" type="number" min="1" max="10000" placeholder="10" value={editingRuntime.rate_limit.max_commands} onChange={(e) => setEditingRuntime({ ...editingRuntime, rate_limit: { ...editingRuntime.rate_limit, max_commands: Number(e.target.value) } })} />
                   </div>
                   <div>
                     <FieldLabel>Rate Limit Window Seconds</FieldLabel>
-                    <input className="command-target-input" type="number" placeholder="60" value={editingRuntime.rate_limit.time_window} onChange={(e) => setEditingRuntime({ ...editingRuntime, rate_limit: { ...editingRuntime.rate_limit, time_window: Number(e.target.value) } })} />
+                    <input className="command-target-input" type="number" min="1" max="86400" placeholder="60" value={editingRuntime.rate_limit.time_window} onChange={(e) => setEditingRuntime({ ...editingRuntime, rate_limit: { ...editingRuntime.rate_limit, time_window: Number(e.target.value) } })} />
                   </div>
                 </div>
                 <p className="text-xs u-text-muted">
@@ -683,7 +720,7 @@ export function ControlPanel() {
         {drawerOpen && (
           <>
             <div className="control-drawer-backdrop" onClick={closeDrawer} />
-            <div className="control-drawer">
+            <div className="control-drawer" role="dialog" aria-modal="true" aria-label={editingAgent.uuid ? 'Edit agent' : 'New agent'} ref={drawerRef}>
               <div className="control-drawer-header">
                 <h3>{editingAgent.uuid ? 'Edit Agent' : 'New Agent'}</h3>
                 <button type="button" className="control-drawer-close" onClick={closeDrawer} aria-label="Close">
@@ -791,7 +828,7 @@ export function ControlPanel() {
                         <Save className="w-4 h-4" /> {savingAgent ? 'Saving…' : (editingAgent.uuid ? 'Save Agent' : 'Create Agent')}
                       </button>
                       {editingAgent.uuid && (
-                        <button className="command-button danger" onClick={() => handleDeleteAgent(editingAgent.uuid)}>
+                        <button className="command-button danger" onClick={() => handleDeleteAgent(editingAgent.uuid, editingAgent.name)}>
                           <Trash2 className="w-4 h-4" /> Delete Agent
                         </button>
                       )}

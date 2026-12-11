@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { ChevronDown } from 'lucide-react';
 import { CustomConfig } from '../hooks/useCustomConfig';
 import { useYalsClient } from '../hooks/useYalsClient';
+import { usePolling } from '../hooks/usePolling';
 import { ProbeRow, ProbeSeriesPoint } from '../types/yals';
 import { PageHeader } from '../components/PageHeader';
 import { PageFooter } from '../components/PageFooter';
@@ -102,22 +103,33 @@ export function ProbesPage({ config }: ProbesPageProps) {
       .catch((e) => setError(getErrorMessage(e)));
   }, [fetchProbesMeta]);
 
+  // The agent|window the page currently shows; responses for an older
+  // selection are discarded.
+  const selectionRef = useRef('');
+
   const load = useCallback(() => {
     if (!agent) return;
+    const requested = `${agent}|${windowSel}`;
     fetchProbes(agent, windowSel)
       .then((res) => {
+        // Ignore a slow response for a previous agent/window selection.
+        if (selectionRef.current !== requested) return;
         setRows(res.rows || []);
         setError(null);
       })
       .catch((e) => setError(getErrorMessage(e)));
   }, [fetchProbes, agent, windowSel]);
 
+  // Switching agent or window: load immediately. Series are cached per
+  // agent|window|target, so a chart never shows another selection's data while
+  // its own is loading.
   useEffect(() => {
-    if (!agent) return;
+    selectionRef.current = `${agent}|${windowSel}`;
     load();
-    const id = setInterval(load, 15000);
-    return () => clearInterval(id);
-  }, [load, agent]);
+  }, [agent, windowSel, load]);
+
+  // Periodic refresh while the tab is visible.
+  usePolling(load, 15000, !!agent, false);
 
   const toggleExpand = (name: string) => {
     setExpanded((prev) => {
@@ -136,9 +148,13 @@ export function ProbesPage({ config }: ProbesPageProps) {
   // the charts stay live alongside the table.
   const refreshSeries = useCallback(() => {
     if (!agent || expanded.size === 0) return;
+    const requested = `${agent}|${windowSel}`;
     for (const name of expanded) {
       fetchProbeSeries(agent, name, windowSel)
-        .then((res) => setSeries((prev) => ({ ...prev, [name]: res.points || [] })))
+        .then((res) => {
+          if (selectionRef.current !== requested) return;
+          setSeries((prev) => ({ ...prev, [`${requested}|${name}`]: res.points || [] }));
+        })
         .catch(() => {
           // Keep the previous series rather than blanking the chart on a blip.
         });
@@ -146,11 +162,9 @@ export function ProbesPage({ config }: ProbesPageProps) {
   }, [agent, windowSel, expanded, fetchProbeSeries]);
 
   useEffect(() => {
-    if (expanded.size === 0) return;
     refreshSeries();
-    const id = setInterval(refreshSeries, 15000);
-    return () => clearInterval(id);
-  }, [refreshSeries, expanded]);
+  }, [refreshSeries]);
+  usePolling(refreshSeries, 15000, expanded.size > 0, false);
 
   // Target labels are the same for every agent (one shared targets.yaml), so the
   // option sets are stable as the selected agent changes.
@@ -189,41 +203,41 @@ export function ProbesPage({ config }: ProbesPageProps) {
         <div className="container">
           <div className="probes-toolbar">
             <div className="probes-toolbar-left">
-              <select value={agent} onChange={(e) => setAgent(e.target.value)} className="command-select">
+              <select value={agent} onChange={(e) => setAgent(e.target.value)} className="command-select" aria-label="Agent">
                 {agents.length === 0 && <option value="">No agents</option>}
                 {agents.map((a) => (
                   <option key={a} value={a}>{a}</option>
                 ))}
               </select>
-              <select value={locationFilter} onChange={(e) => setLocationFilter(e.target.value)} className="command-select">
+              <select value={locationFilter} onChange={(e) => setLocationFilter(e.target.value)} className="command-select" aria-label="Location">
                 <option value="all">All Locations</option>
                 {locations.map((v) => (
                   <option key={v} value={v}>{v}</option>
                 ))}
               </select>
-              <select value={ispFilter} onChange={(e) => setIspFilter(e.target.value)} className="command-select">
+              <select value={ispFilter} onChange={(e) => setIspFilter(e.target.value)} className="command-select" aria-label="ISP">
                 <option value="all">All ISPs</option>
                 {isps.map((v) => (
                   <option key={v} value={v}>{v}</option>
                 ))}
               </select>
-              <select value={protocolFilter} onChange={(e) => setProtocolFilter(e.target.value)} className="command-select">
+              <select value={protocolFilter} onChange={(e) => setProtocolFilter(e.target.value)} className="command-select" aria-label="Protocol">
                 <option value="all">All Protocols</option>
                 {protocols.map((v) => (
                   <option key={v} value={v}>{v}</option>
                 ))}
               </select>
             </div>
-            <div className="probes-windows">
+            <div className="probes-windows" role="group" aria-label="Time window">
               {WINDOWS.map((w) => (
-                <button key={w} type="button" className={`probes-window ${windowSel === w ? 'active' : ''}`} onClick={() => setWindowSel(w)}>
+                <button key={w} type="button" className={`probes-window ${windowSel === w ? 'active' : ''}`} aria-pressed={windowSel === w} onClick={() => setWindowSel(w)}>
                   {w}
                 </button>
               ))}
             </div>
           </div>
 
-          {error && <div className="command-status error">{error}</div>}
+          {error && <div className="banner banner-error" role="alert">{error}</div>}
 
           <div className="control-table-wrap" ref={wrapRef}>
             <table className="control-table">
@@ -234,8 +248,14 @@ export function ProbesPage({ config }: ProbesPageProps) {
                   <th>ISP</th>
                   <th>Protocol</th>
                   {([['latest', 'Latest'], ['avg', 'Avg'], ['worst', 'Worst'], ['jitter', 'Jitter'], ['loss', 'Loss']] as [SortKey, string][]).map(([key, label]) => (
-                    <th key={key} className="probes-th-sortable" onClick={() => toggleSort(key)} title={`Sort by ${label}`}>
-                      {label}{sortKey === key ? (sortDir === 'asc' ? ' ▲' : ' ▼') : ''}
+                    <th
+                      key={key}
+                      className="probes-th-sortable"
+                      aria-sort={sortKey === key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
+                    >
+                      <button type="button" className="th-sort-button" onClick={() => toggleSort(key)} title={`Sort by ${label}`}>
+                        {label}{sortKey === key ? (sortDir === 'asc' ? ' ▲' : ' ▼') : ''}
+                      </button>
                     </th>
                   ))}
                   <th aria-label="Expand"></th>
@@ -244,6 +264,7 @@ export function ProbesPage({ config }: ProbesPageProps) {
               <tbody>
                 {sortedRows.map((r) => {
                   const isOpen = expanded.has(r.name);
+                  const rowSeries = series[`${agent}|${windowSel}|${r.name}`];
                   return (
                     <Fragment key={r.name}>
                       <tr>
@@ -272,8 +293,8 @@ export function ProbesPage({ config }: ProbesPageProps) {
                         <tr>
                           <td colSpan={10} className="probes-chart-cell">
                             <div className="probes-chart-sticky" style={wrapWidth ? { width: `${wrapWidth}px` } : undefined}>
-                              {series[r.name]
-                                ? <LatencyChart points={series[r.name]} name={r.name} />
+                              {rowSeries
+                                ? <LatencyChart points={rowSeries} name={r.name} />
                                 : <div className="latency-chart-empty">Loading…</div>}
                             </div>
                           </td>
