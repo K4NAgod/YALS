@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
@@ -88,5 +89,33 @@ func TestOutputRelayDeltas(t *testing.T) {
 func TestPasswordsEqual(t *testing.T) {
 	if !passwordsEqual("secret", "secret") || passwordsEqual("secret", "Secret") || passwordsEqual("", "x") {
 		t.Fatal("passwordsEqual is wrong")
+	}
+}
+
+func TestGetRealIP(t *testing.T) {
+	h := &Handler{}
+	cases := []struct {
+		name, remote, realIP, xff, want string
+	}{
+		{"direct public client ignores headers", "203.0.113.5:1234", "1.2.3.4", "1.2.3.4", "203.0.113.5"},
+		{"loopback proxy X-Real-IP", "127.0.0.1:5555", "198.51.100.7", "", "198.51.100.7"},
+		{"private proxy right-most XFF", "10.0.0.2:5555", "", "6.6.6.6, 198.51.100.8", "198.51.100.8"},
+		{"proxy with bogus headers", "[::1]:5555", "not-an-ip", "junk", "::1"},
+		{"proxy without headers", "192.168.1.10:80", "", "", "192.168.1.10"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.RemoteAddr = tc.remote
+			if tc.realIP != "" {
+				r.Header.Set("X-Real-IP", tc.realIP)
+			}
+			if tc.xff != "" {
+				r.Header.Set("X-Forwarded-For", tc.xff)
+			}
+			if got := h.getRealIP(r); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

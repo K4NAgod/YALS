@@ -9,12 +9,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Supported values for Config.Server.Transport.
-const (
-	TransportTLS = "tls"
-	TransportH2C = "h2c"
-)
-
 // Config represents the file-based server bootstrap configuration.
 type Config struct {
 	Server struct {
@@ -22,23 +16,25 @@ type Config struct {
 		Port     int    `yaml:"port"`
 		Password string `yaml:"password"`
 		LogLevel string `yaml:"log_level"`
-		// TrustProxyHeaders controls whether X-Real-IP / X-Forwarded-For headers
-		// are honored when determining the client IP. Only enable this when the
-		// server sits behind a trusted reverse proxy that sets these headers;
-		// otherwise clients can spoof them to forge logs or bypass rate limits.
-		TrustProxyHeaders bool `yaml:"trust_proxy_headers"`
-		// Transport selects how the unified HTTP + gRPC port is served:
-		//   "tls" (default) — HTTPS with the built-in self-signed certificate.
-		//   "h2c"           — plain HTTP/1.1 + cleartext HTTP/2 (prior knowledge),
-		//                     for running behind a reverse proxy that terminates
-		//                     TLS and forwards gRPC as h2c (e.g. nginx grpc://).
-		Transport string `yaml:"transport"`
+		// TLS serves HTTPS with the certificate at CertPath/KeyPath. When false
+		// the port speaks plain HTTP/1.1 plus cleartext HTTP/2 (h2c), for running
+		// behind a reverse proxy that terminates TLS.
+		TLS      Bool   `yaml:"tls"`
+		CertPath string `yaml:"cert_path"`
+		KeyPath  string `yaml:"key_path"`
 	} `yaml:"server"`
 
 	Database struct {
 		Path string `yaml:"path"`
 	} `yaml:"database"`
+
+	// LegacyKeys lists settings from older releases found in the file that no
+	// longer have any effect, so startup can point them out.
+	LegacyKeys []string `yaml:"-"`
 }
+
+// legacyServerKeys are server settings removed in favor of tls/cert_path/key_path.
+var legacyServerKeys = []string{"transport", "trust_proxy_headers"}
 
 // RuntimeSettings represents hot-reloadable server runtime options.
 type RuntimeSettings struct {
@@ -77,13 +73,24 @@ func LoadConfig(filename string) (*Config, error) {
 	if config.Server.LogLevel == "" {
 		config.Server.LogLevel = "info"
 	}
-	switch strings.ToLower(strings.TrimSpace(config.Server.Transport)) {
-	case "", TransportTLS:
-		config.Server.Transport = TransportTLS
-	case TransportH2C:
-		config.Server.Transport = TransportH2C
-	default:
-		return nil, fmt.Errorf("invalid server.transport %q: must be %q or %q", config.Server.Transport, TransportTLS, TransportH2C)
+	var raw struct {
+		Server map[string]any `yaml:"server"`
+	}
+	if yaml.Unmarshal(data, &raw) == nil {
+		for _, key := range legacyServerKeys {
+			if _, ok := raw.Server[key]; ok {
+				config.LegacyKeys = append(config.LegacyKeys, "server."+key)
+			}
+		}
+	}
+
+	config.Server.CertPath = strings.TrimSpace(config.Server.CertPath)
+	config.Server.KeyPath = strings.TrimSpace(config.Server.KeyPath)
+	if config.Server.TLS && (config.Server.CertPath == "" || config.Server.KeyPath == "") {
+		return nil, fmt.Errorf("server.tls is enabled: server.cert_path and server.key_path are required")
+	}
+	if config.Server.Port <= 0 || config.Server.Port > 65535 {
+		return nil, fmt.Errorf("invalid server.port %d", config.Server.Port)
 	}
 	if config.Database.Path == "" {
 		config.Database.Path = filepath.Clean("./data/yals.db")
@@ -125,4 +132,24 @@ var globalConfig *Config
 // GetConfig returns the current bootstrap configuration.
 func GetConfig() *Config {
 	return globalConfig
+}
+
+// Bool is a YAML boolean that also accepts the quoted forms "true"/"false"
+// (and yes/no, on/off, 1/0), so `tls: "true"` and `tls: true` behave the same.
+type Bool bool
+
+// UnmarshalYAML implements yaml.Unmarshaler.
+func (b *Bool) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.ScalarNode {
+		return fmt.Errorf("line %d: expected true or false", node.Line)
+	}
+	switch strings.ToLower(strings.TrimSpace(node.Value)) {
+	case "true", "yes", "on", "1":
+		*b = true
+	case "false", "no", "off", "0", "":
+		*b = false
+	default:
+		return fmt.Errorf("line %d: expected true or false, got %q", node.Line, node.Value)
+	}
+	return nil
 }

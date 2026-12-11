@@ -14,7 +14,8 @@ REPO_REF="${YALS_REPO_REF:-main}"
 CONFIG_FILE="$SERVER_DIR/config.yaml"
 SERVICE_FILE="/etc/systemd/system/yals.service"
 WEB_DIR="$SERVER_DIR/web"
-SERVER_TRANSPORT="tls"
+TLS_CERT=""
+TLS_KEY=""
 
 # 官方 tarball 的 Go 装在 /usr/local/go/bin、snap 装在 /snap/bin，这些目录通常不在
 # sudo 的 secure_path 里，会导致"已装 Go 却检测为未安装"。显式补进 PATH。
@@ -177,10 +178,6 @@ write_config() {
     echo "[INFO] 旧配置已备份为 $CONFIG_FILE.bak"
   fi
 
-  # h2c 模式默认部署在反向代理之后，信任其传入的真实客户端 IP
-  local trust_proxy="false"
-  [[ "$SERVER_TRANSPORT" == "h2c" ]] && trust_proxy="true"
-
   # 转义 YAML 双引号字符串中的 \ 与 "
   local escaped_password="${SERVER_PASSWORD//\\/\\\\}"
   escaped_password="${escaped_password//\"/\\\"}"
@@ -192,10 +189,11 @@ server:
   host: "$SERVER_HOST"
   port: $SERVER_PORT
   password: "$escaped_password"
-  # tls: 内置自签证书 HTTPS；h2c: 明文 HTTP/1.1 + h2c，由外部反向代理终止 TLS
-  transport: "$SERVER_TRANSPORT"
-  # 仅当服务位于可信反向代理之后时才开启，否则客户端可伪造 X-Forwarded-For
-  trust_proxy_headers: $trust_proxy
+  # tls: true 使用下方证书提供 HTTPS（证书续期后自动重新加载）
+  # tls: false 为明文 HTTP + h2c，由 nginx/Caddy 等外部程序终止 TLS
+  tls: $SERVER_TLS
+  cert_path: "$TLS_CERT"
+  key_path: "$TLS_KEY"
   log_level: "info"
 
 database:
@@ -245,7 +243,8 @@ while [[ $# -gt 0 ]]; do
     --server-port) SERVER_PORT="$2"; shift 2;;
     --server-password) SERVER_PASSWORD="$2"; shift 2;;
     --web-dir) WEB_DIR="$2"; shift 2;;
-    --transport) SERVER_TRANSPORT="$2"; shift 2;;
+    --tls-cert) TLS_CERT="$2"; shift 2;;
+    --tls-key) TLS_KEY="$2"; shift 2;;
     --repo) REPO_URL="$2"; shift 2;;
     --ref) REPO_REF="$2"; shift 2;;
     *)
@@ -253,16 +252,22 @@ while [[ $# -gt 0 ]]; do
       echo "用法示例:"
       echo "  sudo ./install_server.sh --server-host 0.0.0.0 --server-port 8080 --server-password abc123 --web-dir /etc/yals/web"
       echo "可选: --repo <git地址或本地路径> --ref <分支/标签> (默认 $REPO_URL / $REPO_REF)"
-      echo "可选: --transport tls|h2c (默认 tls；h2c 用于由 nginx/Caddy 等外部程序终止 TLS)"
+      echo "可选: --tls-cert <证书PEM路径> --tls-key <私钥PEM路径> 启用 HTTPS；不传则为明文 HTTP/h2c，由 nginx/Caddy 等外部程序终止 TLS"
       exit 1
       ;;
   esac
 done
 
-case "$SERVER_TRANSPORT" in
-  tls|h2c) ;;
-  *) echo "[ERROR] --transport 只能是 tls 或 h2c"; exit 1;;
-esac
+SERVER_TLS="false"
+if [[ -n "$TLS_CERT" || -n "$TLS_KEY" ]]; then
+  if [[ -z "$TLS_CERT" || -z "$TLS_KEY" ]]; then
+    echo "[ERROR] --tls-cert 与 --tls-key 必须同时提供"; exit 1
+  fi
+  if [[ ! -r "$TLS_CERT" || ! -r "$TLS_KEY" ]]; then
+    echo "[ERROR] 证书或私钥文件不可读: $TLS_CERT / $TLS_KEY"; exit 1
+  fi
+  SERVER_TLS="true"
+fi
 
 if [[ -z "$SERVER_HOST" || -z "$SERVER_PORT" || -z "$SERVER_PASSWORD" ]]; then
   echo "[ERROR] 缺少必要参数: --server-host, --server-port, --server-password"
@@ -286,6 +291,6 @@ echo "📁 配置文件路径: $CONFIG_FILE"
 echo "🌐 前端目录路径: $WEB_DIR"
 echo "🧠 查看运行状态: systemctl status yals.service"
 echo "🪶 实时日志查看: journalctl -u yals.service -f"
-if [[ "$SERVER_TRANSPORT" == "h2c" ]]; then
-  echo "⚠️  h2c 模式为明文传输：请让反向代理终止 TLS，并确保该端口只对代理开放（建议 --server-host 127.0.0.1）"
+if [[ "$SERVER_TLS" == "false" ]]; then
+  echo "⚠️  未启用 TLS（明文 HTTP/h2c）：请由反向代理终止 TLS，并确保该端口只对代理开放（建议 --server-host 127.0.0.1）"
 fi

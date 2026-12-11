@@ -1,13 +1,15 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,7 +17,6 @@ import (
 	"YALS/internal/logger"
 	"YALS/internal/plugin"
 	"YALS/internal/proto"
-	yalstls "YALS/internal/tls"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -24,72 +25,55 @@ import (
 	"google.golang.org/grpc/metadata"
 )
 
-// buildTLSConfig constructs the TLS configuration used to dial the server. The
-// agent trusts the server if EITHER:
-//  1. the presented certificate is exactly the built-in YALS self-signed cert
-//     (a direct agent↔server link, no certificate setup needed), OR
-//  2. the certificate passes standard CA validation (system roots) for the
-//     connection hostname — i.e. the server is reached through a TLS-terminating
-//     reverse proxy / CDN holding a real, publicly-trusted certificate.
-//
-// This dual trust lets one agent work both directly and behind a public proxy.
-func (c *Client) buildTLSConfig(hostname string) (*tls.Config, error) {
-	builtinDER, err := yalstls.BuiltinCertDER()
-	if err != nil {
-		return nil, fmt.Errorf("load built-in certificate: %w", err)
-	}
+// TLSOptions controls how the agent connects to the server.
+type TLSOptions struct {
+	// Plaintext dials over cleartext HTTP/2 (h2c), for a server with tls: false
+	// reached directly on a trusted network.
+	Plaintext bool
+	// CAFile is a PEM bundle trusted in addition to the system roots, e.g. for a
+	// self-signed or private-CA server certificate.
+	CAFile string
+	// InsecureSkipVerify disables certificate verification entirely.
+	InsecureSkipVerify bool
+}
 
-	return &tls.Config{
+// buildTLSConfig returns the client TLS configuration: standard certificate
+// verification against the system roots (plus CAFile, if set) for hostname.
+func buildTLSConfig(hostname string, opts TLSOptions) (*tls.Config, error) {
+	cfg := &tls.Config{
 		ServerName:         hostname,
 		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: true, // default chain check off; replaced by the dual check below
-		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			if len(rawCerts) == 0 {
-				return fmt.Errorf("server presented no certificate")
-			}
-			// 1) Built-in YALS self-signed certificate (direct deployment).
-			if bytes.Equal(rawCerts[0], builtinDER) {
-				return nil
-			}
-			// 2) Otherwise require a publicly-valid certificate for this host
-			//    (server behind a TLS-terminating proxy / CDN with a real cert).
-			leaf, err := x509.ParseCertificate(rawCerts[0])
-			if err != nil {
-				return fmt.Errorf("parse server certificate: %w", err)
-			}
-			intermediates := x509.NewCertPool()
-			for _, der := range rawCerts[1:] {
-				if ic, parseErr := x509.ParseCertificate(der); parseErr == nil {
-					intermediates.AddCert(ic)
-				}
-			}
-			if _, verifyErr := leaf.Verify(x509.VerifyOptions{
-				DNSName:       hostname,
-				Intermediates: intermediates,
-			}); verifyErr != nil {
-				return fmt.Errorf("server certificate is neither the built-in YALS certificate nor a valid certificate for %q: %w", hostname, verifyErr)
-			}
-			return nil
-		},
-	}, nil
+		InsecureSkipVerify: opts.InsecureSkipVerify, //nolint:gosec // explicit opt-in (-insecure)
+	}
+	if opts.CAFile != "" {
+		pemData, err := os.ReadFile(opts.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("read CA file: %w", err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pemData) {
+			return nil, fmt.Errorf("CA file %s contains no PEM certificates", opts.CAFile)
+		}
+		cfg.RootCAs = pool
+	}
+	return cfg, nil
 }
 
 // ConnectToServer connects to the server and handles the gRPC connection
 func (c *Client) ConnectToServer() error {
-	serverAddr := fmt.Sprintf("%s:%d", c.config.Server.Host, c.config.Server.Port)
+	// -s is a bare host name or IP; brackets around an IPv6 literal are optional.
+	hostname := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(c.config.Server.Host), "["), "]")
+	serverAddr := net.JoinHostPort(hostname, strconv.Itoa(c.config.Server.Port))
 
 	var opts []grpc.DialOption
 
-	hostname := c.config.Server.Host
-	if idx := strings.LastIndex(hostname, ":"); idx != -1 {
-		hostname = hostname[:idx]
-	}
-
-	if c.plaintext {
-		// Cleartext HTTP/2 (h2c) to a server running with server.transport: h2c.
+	if c.tlsOptions.Plaintext {
 		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	} else {
-		tlsConfig, err := c.buildTLSConfig(hostname)
+		tlsConfig, err := buildTLSConfig(hostname, c.tlsOptions)
 		if err != nil {
 			return fmt.Errorf("failed to build TLS config: %w", err)
 		}
@@ -102,7 +86,7 @@ func (c *Client) ConnectToServer() error {
 		PermitWithoutStream: true,
 	}))
 
-	if c.plaintext {
+	if c.tlsOptions.Plaintext {
 		logger.Infof("Connecting to server at %s (plaintext h2c)", serverAddr)
 	} else {
 		logger.Infof("Connecting to server at %s", serverAddr)

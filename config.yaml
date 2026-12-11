@@ -3,23 +3,20 @@
 # Server settings
 server:
   host: "0.0.0.0"
-  port: 8080  # Unified port for both gRPC (agent connections) and HTTP (web interface)
-  password: "your_password"
+  port: 8080  # One port for the web UI and the agents' gRPC connections
+  password: "your_password"  # control-panel password (empty disables the panel)
   log_level: "info"  # debug, info, warn, error
-  # TLS uses a built-in self-signed certificate (agents pin it). Custom
-  # certificates are not supported; put YALS behind a TLS-terminating reverse
-  # proxy if the web UI needs a browser-trusted certificate.
-  # Only enable when behind a trusted reverse proxy that sets X-Real-IP /
-  # X-Forwarded-For. When false (default) the real connection address is used for
-  # logging and rate limiting, preventing clients from spoofing these headers.
-  trust_proxy_headers: false
-  # How the unified port is served:
-  #   tls (default) - HTTPS with the built-in self-signed certificate.
-  #   h2c           - plain HTTP/1.1 + cleartext HTTP/2 (gRPC over h2c), for
-  #                   running behind nginx/Caddy/etc. that terminates TLS.
-  #                   Bind to 127.0.0.1 (or a private address) and enable
-  #                   trust_proxy_headers when using it.
-  transport: "tls"
+
+  # tls: true  -> HTTPS with the certificate below (renewed files are picked up
+  #               automatically, no restart needed).
+  # tls: false -> plain HTTP + cleartext HTTP/2 (h2c), for running behind
+  #               nginx / Caddy / HAProxy ... that terminates TLS. Bind host to
+  #               127.0.0.1 (or a private address) in this mode.
+  # X-Real-IP / X-Forwarded-For are only trusted from loopback/private peers
+  # (a local reverse proxy), never from direct internet clients.
+  tls: false
+  cert_path: ""  # PEM certificate (full chain); only used when tls: true
+  key_path: ""   # PEM private key; only used when tls: true
 
 # Database settings
 database:

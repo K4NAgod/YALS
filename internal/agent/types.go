@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"fmt"
 	"os/exec"
 	"sync"
 	"sync/atomic"
@@ -42,8 +43,8 @@ type Client struct {
 	bootPort  int
 	bootUUID  string
 	bootToken string
-	// plaintext dials the server over h2c instead of TLS (-plaintext).
-	plaintext bool
+	// tlsOptions controls transport security when dialing the server.
+	tlsOptions TLSOptions
 
 	// sendMu serializes writes to the gRPC stream: command output, metrics and
 	// probe reports are produced by separate goroutines, but a gRPC stream is not
@@ -85,9 +86,9 @@ func NewClient(host string, port int, uuid string, token string) *Client {
 	return NewClientWithConfig(agentConfig)
 }
 
-// NewClientWithConfig creates a new agent client with configuration. The agent
-// verifies the server by pinning the built-in certificate; there is nothing to
-// configure for TLS trust.
+// NewClientWithConfig creates a new agent client with configuration. By default
+// it connects over TLS with standard certificate verification; see
+// SetTLSOptions.
 func NewClientWithConfig(agentConfig *config.AgentConfig) *Client {
 	plugin.GetManager().SetConfig(agentConfig)
 
@@ -102,9 +103,18 @@ func NewClientWithConfig(agentConfig *config.AgentConfig) *Client {
 	}
 }
 
-// SetPlaintext makes the agent dial the server over cleartext HTTP/2 (h2c)
-// instead of TLS. Only for a server running with server.transport: h2c on a
-// trusted private network: the agent token is sent unencrypted.
-func (c *Client) SetPlaintext(plaintext bool) {
-	c.plaintext = plaintext
+// SetTLSOptions configures how the agent secures its connection to the server.
+// It validates the options (e.g. that the CA file is readable) up front so a
+// misconfiguration fails at startup instead of on every reconnect.
+func (c *Client) SetTLSOptions(opts TLSOptions) error {
+	if opts.Plaintext && (opts.CAFile != "" || opts.InsecureSkipVerify) {
+		return fmt.Errorf("plaintext cannot be combined with a CA file or insecure TLS")
+	}
+	if !opts.Plaintext {
+		if _, err := buildTLSConfig("", opts); err != nil {
+			return err
+		}
+	}
+	c.tlsOptions = opts
+	return nil
 }

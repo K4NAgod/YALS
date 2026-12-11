@@ -66,10 +66,14 @@ function validateAgentForm(agent: AgentConfigPayload): string | null {
 // buildInstallCommand returns the one-line installer the operator runs on the
 // agent host. It pulls install_agent.sh from the repo and runs it with this
 // server's address (derived from the panel's own URL) plus the agent's uuid/token.
+// A panel opened over plain http means the server runs with tls: false, so the
+// agent must connect without TLS as well.
 function buildInstallCommand(uuid: string, token: string): string {
+  const secure = window.location.protocol === 'https:';
   const host = window.location.hostname || 'example.com';
-  const port = window.location.port || (window.location.protocol === 'https:' ? '443' : '80');
-  return `curl -fsSL https://raw.githubusercontent.com/K4NAgod/YALS/refs/heads/main/install_agent.sh | sudo bash -s -- --server-host ${host} --server-port ${port} --uuid ${uuid} --token ${token}`;
+  const port = window.location.port || (secure ? '443' : '80');
+  const plaintext = secure ? '' : ' --plaintext';
+  return `curl -fsSL https://raw.githubusercontent.com/K4NAgod/YALS/refs/heads/main/install_agent.sh | sudo bash -s -- --server-host ${host} --server-port ${port} --uuid ${uuid} --token ${token}${plaintext}`;
 }
 
 export function ControlPanel() {
@@ -846,7 +850,7 @@ export function ControlPanel() {
                         </div>
                         <code className="block break-all">{buildInstallCommand(editingAgent.uuid, editingAgent.token)}</code>
                         <p className="text-xs u-text-muted">
-                          Run this on the agent host. It pulls and builds the agent, then registers it as a systemd service. The agent trusts the server's built-in certificate directly, and also accepts a real CA-trusted certificate when the server is reached through a TLS-terminating reverse proxy / CDN.
+                          Run this on the agent host. It pulls and builds the agent, then registers it as a systemd service. Over HTTPS the agent verifies the server certificate like a browser does (add <code>--ca &lt;file&gt;</code> for a self-signed or private CA). When this panel is opened over plain HTTP the command includes <code>--plaintext</code>, which sends the token unencrypted, so only use it on a trusted network.
                         </p>
                       </div>
                     )}

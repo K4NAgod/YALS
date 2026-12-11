@@ -192,7 +192,9 @@ while [[ $# -gt 0 ]]; do
     --server-port) SERVER_PORT="$2"; shift 2;;
     --uuid) AGENT_UUID="$2"; shift 2;;
     --token) AGENT_TOKEN="$2"; shift 2;;
-    --plaintext) AGENT_EXTRA_ARGS=" -plaintext"; shift;;
+    --plaintext) AGENT_EXTRA_ARGS="$AGENT_EXTRA_ARGS -plaintext"; shift;;
+    --insecure) AGENT_EXTRA_ARGS="$AGENT_EXTRA_ARGS -insecure"; shift;;
+    --ca) AGENT_CA="$2"; shift 2;;
     --repo) REPO_URL="$2"; shift 2;;
     --ref) REPO_REF="$2"; shift 2;;
     *)
@@ -200,7 +202,8 @@ while [[ $# -gt 0 ]]; do
       echo "用法示例:"
       echo "  sudo ./install_agent.sh --server-host lg.example.com --server-port 443 --uuid <uuid> --token <token>"
       echo "可选: --repo <git地址或本地路径> --ref <分支/标签> (默认 $REPO_URL / $REPO_REF)"
-      echo "可选: --plaintext 以明文 h2c 直连 transport: h2c 的服务端（仅限可信内网）"
+      echo "可选: --plaintext 以明文 h2c 直连 tls: false 的服务端（仅限可信内网）"
+      echo "可选: --ca <PEM文件> 额外信任的 CA/自签证书；--insecure 跳过证书校验（不推荐）"
       exit 1
       ;;
   esac
@@ -209,6 +212,15 @@ done
 if [[ -z "$SERVER_HOST" || -z "$SERVER_PORT" || -z "$AGENT_UUID" || -z "$AGENT_TOKEN" ]]; then
   echo "[ERROR] 缺少必要参数: --server-host, --server-port, --uuid, --token"
   exit 1
+fi
+
+if [[ -n "$AGENT_CA" ]]; then
+  if [[ ! -r "$AGENT_CA" ]]; then
+    echo "[ERROR] CA 文件不可读: $AGENT_CA"; exit 1
+  fi
+  mkdir -p "$AGENT_DIR"
+  install -m 0644 "$AGENT_CA" "$AGENT_DIR/agent-ca.pem"
+  AGENT_EXTRA_ARGS="$AGENT_EXTRA_ARGS -ca $AGENT_DIR/agent-ca.pem"
 fi
 
 echo "[YALS] 正在安装 / 升级 YALS Agent..."

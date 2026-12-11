@@ -183,33 +183,37 @@ func (h *Handler) handleIndex(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
-// getRealIP returns the client IP. Proxy headers (X-Real-IP / X-Forwarded-For)
-// are only honored when the operator has explicitly enabled trust_proxy_headers,
-// because otherwise any client can spoof them to forge logs or bypass per-IP
-// rate limiting. Without that flag we fall back to the connection's RemoteAddr.
+// getRealIP returns the client IP used for logging and rate limiting.
+//
+// X-Real-IP / X-Forwarded-For are honored only when the connection itself comes
+// from a loopback or private address, i.e. from a reverse proxy on the same host
+// or network. A client connecting directly from the internet cannot spoof its
+// address this way, so no configuration switch is needed.
 func (h *Handler) getRealIP(r *http.Request) string {
-	if cfg := config.GetConfig(); cfg != nil && cfg.Server.TrustProxyHeaders {
-		if ip := parseIP(r.Header.Get("X-Real-IP")); ip != "" {
-			return ip
-		}
-		// Use the right-most valid entry: it is the address the trusted proxy
-		// itself observed. Left-most entries are supplied by the client and can
-		// be forged to dodge per-IP rate limiting.
-		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-			parts := strings.Split(forwarded, ",")
-			for i := len(parts) - 1; i >= 0; i-- {
-				if ip := parseIP(parts[i]); ip != "" {
-					return ip
-				}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	peer := net.ParseIP(host)
+	if peer == nil || !(peer.IsLoopback() || peer.IsPrivate()) {
+		return host
+	}
+
+	if ip := parseIP(r.Header.Get("X-Real-IP")); ip != "" {
+		return ip
+	}
+	// Use the right-most valid entry: it is the address the proxy itself
+	// observed. Left-most entries are supplied by the client and can be forged
+	// to dodge per-IP rate limiting.
+	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
+		parts := strings.Split(forwarded, ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			if ip := parseIP(parts[i]); ip != "" {
+				return ip
 			}
 		}
 	}
-
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
+	return peer.String()
 }
 
 // parseIP returns the canonical form of s if it is an IP address, else "".

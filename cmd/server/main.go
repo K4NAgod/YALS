@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"flag"
 	"fmt"
 	"log"
@@ -17,12 +16,12 @@ import (
 	"time"
 
 	"YALS/internal/agent"
+	"YALS/internal/certs"
 	"YALS/internal/config"
 	"YALS/internal/handler"
 	"YALS/internal/logger"
 	"YALS/internal/plugin"
 	serverstore "YALS/internal/store/server"
-	yalstls "YALS/internal/tls"
 	"YALS/internal/utils"
 
 	// Register agent plugin metadata so the control API can enumerate plugins and
@@ -53,6 +52,9 @@ func main() {
 	}
 
 	setupLogging(cfg.Server.LogLevel)
+	if len(cfg.LegacyKeys) > 0 {
+		logger.Warnf("%s: obsolete setting(s) ignored: %s. TLS is now controlled by server.tls (currently %v) with cert_path/key_path; the built-in certificate was removed", *configFile, strings.Join(cfg.LegacyKeys, ", "), bool(cfg.Server.TLS))
+	}
 
 	switch cfg.Server.Password {
 	case "":
@@ -122,8 +124,8 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    64 << 10,
 		// Drop the stdlib's benign "TLS handshake error" lines (see
-		// httpErrorLogFilter); they are expected with the built-in self-signed
-		// certificate and would otherwise flood the log on every browser hit.
+		// httpErrorLogFilter); scanners and aborted connections produce them
+		// constantly and they would otherwise flood the log.
 		ErrorLog: log.New(httpErrorLogFilter{}, "", log.Ldate|log.Ltime|log.Lshortfile),
 	}
 
@@ -161,45 +163,37 @@ func main() {
 	logger.Info("Server stopped")
 }
 
-// configureTransport prepares server for the configured transport and returns
-// the function that starts serving.
+// configureTransport prepares server for the configured mode and returns the
+// function that starts serving. Both modes serve the web UI and the agents'
+// gRPC stream on the same port.
 //
-//   - tls: HTTPS with the built-in self-signed certificate. Agents trust it out
-//     of the box (they pin it), so a direct agent↔server link needs no
-//     certificate setup.
-//   - h2c: plain HTTP/1.1 plus cleartext HTTP/2 with prior knowledge on the same
-//     port, so a reverse proxy can terminate TLS and forward the browser traffic
-//     as HTTP/1.1 and the agents' gRPC stream as h2c (nginx `grpc_pass grpc://`,
-//     Caddy `reverse_proxy h2c://`, ...).
+//   - tls: true  — HTTPS with the operator's certificate (cert_path/key_path),
+//     reloaded automatically when the files are renewed.
+//   - tls: false — plain HTTP/1.1 plus cleartext HTTP/2 with prior knowledge
+//     (h2c), so a reverse proxy can terminate TLS and forward the browser
+//     traffic as HTTP/1.1 and the gRPC stream as h2c (nginx `grpc_pass
+//     grpc://`, Caddy `reverse_proxy h2c://`, ...).
 func configureTransport(server *http.Server, cfg *config.Config) func() error {
-	if cfg.Server.Transport == config.TransportH2C {
+	if !cfg.Server.TLS {
 		protocols := new(http.Protocols)
 		protocols.SetHTTP1(true)
 		protocols.SetUnencryptedHTTP2(true)
 		server.Protocols = protocols
 
-		logger.Infof("Starting unified HTTP server (gRPC over h2c + HTTP/1.1) on %s", server.Addr)
+		logger.Infof("Starting HTTP server (web + gRPC over h2c) on %s", server.Addr)
 		if !isLoopbackHost(cfg.Server.Host) {
-			logger.Warnf("server.transport is h2c and %q is not a loopback address: traffic (control password, agent tokens) is unencrypted unless a TLS-terminating proxy is the only thing that can reach this port", cfg.Server.Host)
-		}
-		if !cfg.Server.TrustProxyHeaders {
-			logger.Infof("Behind a reverse proxy, set server.trust_proxy_headers: true so rate limits apply to the real client IP")
+			logger.Warnf("TLS is disabled and %q is not a loopback address: the control password and agent tokens travel unencrypted unless only a TLS-terminating proxy can reach this port", cfg.Server.Host)
 		}
 		return server.ListenAndServe
 	}
 
-	serverCert, err := tls.X509KeyPair(yalstls.BuiltinCertPEM(), yalstls.BuiltinKeyPEM())
+	reloader, err := certs.NewReloader(cfg.Server.CertPath, cfg.Server.KeyPath)
 	if err != nil {
-		logger.Fatalf("Failed to load built-in TLS certificate: %v", err)
+		logger.Fatalf("TLS: %v", err)
 	}
-	server.TLSConfig = &tls.Config{
-		Certificates: []tls.Certificate{serverCert},
-		MinVersion:   tls.VersionTLS12,
-	}
-	logger.Infof("Using built-in TLS certificate (agents trust it directly, or a real cert via a TLS-terminating proxy)")
-	logger.Warnf("Browsers will warn on the self-signed certificate; use a TLS-terminating proxy (optionally with server.transport: h2c) for a trusted web UI")
-	logger.Infof("Starting unified HTTPS server (gRPC + HTTP) on %s", server.Addr)
-	// Empty cert/key paths make ListenAndServeTLS use TLSConfig.Certificates.
+	server.TLSConfig = reloader.TLSConfig()
+	logger.Infof("Starting HTTPS server (web + gRPC) on %s with certificate %s", server.Addr, cfg.Server.CertPath)
+	// Empty cert/key paths make ListenAndServeTLS use TLSConfig.GetCertificate.
 	return func() error { return server.ListenAndServeTLS("", "") }
 }
 
@@ -212,12 +206,10 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// httpErrorLogFilter is the writer behind the HTTPS server's ErrorLog. It drops
-// the stdlib's benign "TLS handshake error" lines — emitted whenever a client
-// rejects the built-in self-signed certificate (every browser does, since it is
-// untrusted by design) or a port scanner opens and immediately drops the
-// connection. These are expected noise, not actionable faults. Every other line
-// is forwarded to stdout unchanged, matching the rest of the server's logging.
+// httpErrorLogFilter is the writer behind the server's ErrorLog. It drops the
+// stdlib's "TLS handshake error" lines, emitted whenever a port scanner or a
+// client with a mismatched certificate opens and drops a connection: expected
+// noise, not actionable faults. Every other line goes to stdout unchanged.
 type httpErrorLogFilter struct{}
 
 func (httpErrorLogFilter) Write(p []byte) (int, error) {
