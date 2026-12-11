@@ -13,6 +13,13 @@ server:
   # X-Forwarded-For. When false (default) the real connection address is used for
   # logging and rate limiting, preventing clients from spoofing these headers.
   trust_proxy_headers: false
+  # How the unified port is served:
+  #   tls (default) - HTTPS with the built-in self-signed certificate.
+  #   h2c           - plain HTTP/1.1 + cleartext HTTP/2 (gRPC over h2c), for
+  #                   running behind nginx/Caddy/etc. that terminates TLS.
+  #                   Bind to 127.0.0.1 (or a private address) and enable
+  #                   trust_proxy_headers when using it.
+  transport: "tls"
 
 # Database settings
 database:

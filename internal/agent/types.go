@@ -42,6 +42,8 @@ type Client struct {
 	bootPort  int
 	bootUUID  string
 	bootToken string
+	// plaintext dials the server over h2c instead of TLS (-plaintext).
+	plaintext bool
 
 	// sendMu serializes writes to the gRPC stream: command output, metrics and
 	// probe reports are produced by separate goroutines, but a gRPC stream is not
@@ -98,4 +100,11 @@ func NewClientWithConfig(agentConfig *config.AgentConfig) *Client {
 		bootUUID:       agentConfig.Server.UUID,
 		bootToken:      agentConfig.Server.Token,
 	}
+}
+
+// SetPlaintext makes the agent dial the server over cleartext HTTP/2 (h2c)
+// instead of TLS. Only for a server running with server.transport: h2c on a
+// trusted private network: the agent token is sent unencrypted.
+func (c *Client) SetPlaintext(plaintext bool) {
+	c.plaintext = plaintext
 }

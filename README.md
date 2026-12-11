@@ -178,6 +178,7 @@ server:
   password: "your_password"          # control-panel login password
   log_level: "info"                  # debug | info | warn | error
   trust_proxy_headers: false         # honor X-Real-IP / X-Forwarded-For only behind a trusted proxy
+  transport: "tls"                   # tls (built-in cert) | h2c (behind a TLS-terminating proxy)
 
 database:
   path: "./data/yals.db"             # SQLite database (auto-created)
@@ -187,6 +188,7 @@ database:
 |---|---|
 | `server.host` / `server.port` | Bind address and unified HTTPS/gRPC port |
 | `server.password` | Password for the `/control` panel (empty disables the panel; use 12+ characters) |
+| `server.transport` | `tls` (default): HTTPS with the built-in certificate. `h2c`: plain HTTP/1.1 + cleartext HTTP/2 on the same port, so another program (nginx, Caddy, HAProxy, …) terminates TLS — see [Reverse proxy](#reverse-proxy-public-deployment) |
 | `server.trust_proxy_headers` | When `true`, derive client IP from `X-Real-IP` / `X-Forwarded-For` (only enable behind a trusted reverse proxy) |
 | `database.path` | SQLite file path |
 
@@ -238,7 +240,8 @@ Agents are defined in the control panel, not in a local file.
 | `-s` | — | Server host/address (required) |
 | `-p` | `443` | Server port (required) |
 | `-u` | — | Agent UUID from the control panel (required) |
-| `-t` | — | Agent token from the control panel (required) |
+| `-t` | — | Agent token from the control panel (required; or env `YALS_AGENT_TOKEN`) |
+| `-plaintext` | `false` | Dial over cleartext h2c instead of TLS — only for a `transport: h2c` server on a trusted private network |
 | `-version` | — | Print version + bundled plugins and exit |
 
 The agent verifies the server's TLS certificate by pinning the built‑in
@@ -329,6 +332,11 @@ curl -fsSL https://raw.githubusercontent.com/K4NAgod/YALS/refs/heads/main/instal
 sudo ./install_agent.sh update
 ```
 
+Server option `--transport h2c` writes `transport: "h2c"` (and
+`trust_proxy_headers: true`) for running behind a TLS-terminating proxy; agent
+option `--plaintext` dials such a server directly over h2c (private networks
+only).
+
 Optional for both: `--repo <git-url-or-local-path>` and `--ref <branch/tag>`
 (or env `YALS_REPO_URL` / `YALS_REPO_REF`) to build from a specific source —
 including a **local repository path**. Services:
@@ -336,33 +344,88 @@ including a **local repository path**. Services:
 
 ---
 
-## nginx reverse proxy (public deployment)
+## Reverse proxy (public deployment)
 
-The agent↔server link is a long-lived gRPC/HTTP2 stream, and the server serves
-TLS with its self-signed certificate. To front it with nginx (terminating a real
-certificate for browsers and the agents), proxy with `grpc_pass` over **`grpcs://`**
-and **disable upstream verification** (the origin certificate is self-signed) —
-without this the gRPC calls are answered by the web handler and fail with
-`404 / Unimplemented`. Use long timeouts so the stream is not cut:
+The agent↔server link is a long-lived gRPC/HTTP2 stream on the same port as the
+web UI. The proxy must forward it as **HTTP/2** (`grpc_pass` in nginx) — a plain
+`proxy_pass` or an HTTP/1.1 hop makes the server answer the gRPC call from its
+web handler and the agent fails with `404 / Unimplemented`. Use long timeouts so
+the stream is not cut. Agents then connect to the proxy's hostname and port and
+trust its real certificate through normal CA validation.
+
+### Recommended: `transport: h2c` (the proxy owns TLS)
+
+Run YALS in plain HTTP mode on loopback and let the proxy terminate TLS:
+
+```yaml
+server:
+  host: "127.0.0.1"
+  port: 8080
+  transport: "h2c"
+  trust_proxy_headers: true
+```
+
+nginx — gRPC paths (`/proto.AgentService/…`) go to `grpc_pass grpc://` (h2c),
+everything else to a normal `proxy_pass` with buffering off for the live
+command output (SSE):
 
 ```nginx
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    http2 on;
     server_name lg.example.com;
 
     ssl_certificate     /etc/letsencrypt/live/lg.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/lg.example.com/privkey.pem;
 
-    location / {
-        grpc_pass grpcs://127.0.0.1:8080;
-
-        # Origin uses YALS's self-signed certificate — do not verify it here.
-        grpc_ssl_verify off;
-
-        # Keep the long-lived agent stream alive.
+    location /proto.AgentService/ {
+        grpc_pass grpc://127.0.0.1:8080;
+        grpc_set_header X-Real-IP $remote_addr;
         grpc_read_timeout  3600s;
         grpc_send_timeout  3600s;
     }
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;          # stream command output immediately
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+Caddy (automatic HTTPS; `h2c://` speaks cleartext HTTP/2 to YALS for both the
+web UI and gRPC):
+
+```caddyfile
+lg.example.com {
+    reverse_proxy h2c://127.0.0.1:8080 {
+        flush_interval -1
+    }
+}
+```
+
+Agents: `./yals_agent -s lg.example.com -p 443 -u <uuid> -t <token>`. On a
+trusted private network an agent can also skip the proxy and dial the h2c port
+directly with `-plaintext` (unencrypted — the token is sent in the clear).
+
+> In h2c mode the port itself is unencrypted: bind it to `127.0.0.1` or a private
+> address that only the proxy can reach. The server logs a warning otherwise.
+
+### Default `transport: tls` behind nginx
+
+If YALS keeps serving its built-in self-signed certificate, proxy over
+**`grpcs://`** and disable upstream verification:
+
+```nginx
+location / {
+    grpc_pass grpcs://127.0.0.1:8080;
+    grpc_ssl_verify off;              # origin uses YALS's self-signed certificate
+    grpc_read_timeout  3600s;
+    grpc_send_timeout  3600s;
 }
 ```
 
@@ -374,7 +437,7 @@ a non-proxied hostname while browsers use the CDN.
 
 ## HTTP API reference
 
-All endpoints are served over HTTPS on the configured port.
+All endpoints are served on the configured port (HTTPS, or plain HTTP with `transport: h2c`).
 
 Public (looking glass):
 
@@ -441,6 +504,8 @@ server hot-reloads it and pushes the new config to all online agents.
   casual MITM but **not** an attacker who has the binary — for stronger server
   authentication use a real certificate (path 2). Agent identity is additionally
   protected by the per‑agent token.
+  - **`transport: h2c`:** the server speaks plain HTTP/1.1 + h2c and TLS is
+    entirely the proxy's job; keep the port reachable only by the proxy.
   - **Behind a CDN/proxy:** the agent↔server link is a long‑lived gRPC/HTTP2
     stream, so the proxy must use `grpc_pass` with HTTP/2 (a plain `proxy_pass`
     or an HTTP/1.1 hop makes the server answer the gRPC call from its web handler

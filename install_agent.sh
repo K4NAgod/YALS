@@ -13,6 +13,7 @@ AGENT_BIN="/usr/bin/yals_agent"
 REPO_URL="${YALS_REPO_URL:-https://github.com/K4NAgod/YALS.git}"
 REPO_REF="${YALS_REPO_REF:-main}"
 SERVICE_FILE="/etc/systemd/system/yals_agent.service"
+AGENT_EXTRA_ARGS=""
 
 # 官方 tarball 的 Go 装在 /usr/local/go/bin、snap 装在 /snap/bin，这些目录通常不在
 # sudo 的 secure_path 里，会导致"已装 Go 却检测为未安装"。显式补进 PATH。
@@ -139,7 +140,7 @@ After=network.target
 [Service]
 Type=simple
 EnvironmentFile=$AGENT_ENV_FILE
-ExecStart=$AGENT_BIN -s $SERVER_HOST -p $SERVER_PORT -u $AGENT_UUID
+ExecStart=$AGENT_BIN -s $SERVER_HOST -p $SERVER_PORT -u $AGENT_UUID$AGENT_EXTRA_ARGS
 NoNewPrivileges=true
 PrivateTmp=true
 Restart=always
@@ -191,6 +192,7 @@ while [[ $# -gt 0 ]]; do
     --server-port) SERVER_PORT="$2"; shift 2;;
     --uuid) AGENT_UUID="$2"; shift 2;;
     --token) AGENT_TOKEN="$2"; shift 2;;
+    --plaintext) AGENT_EXTRA_ARGS=" -plaintext"; shift;;
     --repo) REPO_URL="$2"; shift 2;;
     --ref) REPO_REF="$2"; shift 2;;
     *)
@@ -198,6 +200,7 @@ while [[ $# -gt 0 ]]; do
       echo "用法示例:"
       echo "  sudo ./install_agent.sh --server-host lg.example.com --server-port 443 --uuid <uuid> --token <token>"
       echo "可选: --repo <git地址或本地路径> --ref <分支/标签> (默认 $REPO_URL / $REPO_REF)"
+      echo "可选: --plaintext 以明文 h2c 直连 transport: h2c 的服务端（仅限可信内网）"
       exit 1
       ;;
   esac

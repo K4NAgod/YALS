@@ -4,8 +4,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
+)
+
+// Supported values for Config.Server.Transport.
+const (
+	TransportTLS = "tls"
+	TransportH2C = "h2c"
 )
 
 // Config represents the file-based server bootstrap configuration.
@@ -20,6 +27,12 @@ type Config struct {
 		// server sits behind a trusted reverse proxy that sets these headers;
 		// otherwise clients can spoof them to forge logs or bypass rate limits.
 		TrustProxyHeaders bool `yaml:"trust_proxy_headers"`
+		// Transport selects how the unified HTTP + gRPC port is served:
+		//   "tls" (default) — HTTPS with the built-in self-signed certificate.
+		//   "h2c"           — plain HTTP/1.1 + cleartext HTTP/2 (prior knowledge),
+		//                     for running behind a reverse proxy that terminates
+		//                     TLS and forwards gRPC as h2c (e.g. nginx grpc://).
+		Transport string `yaml:"transport"`
 	} `yaml:"server"`
 
 	Database struct {
@@ -63,6 +76,14 @@ func LoadConfig(filename string) (*Config, error) {
 
 	if config.Server.LogLevel == "" {
 		config.Server.LogLevel = "info"
+	}
+	switch strings.ToLower(strings.TrimSpace(config.Server.Transport)) {
+	case "", TransportTLS:
+		config.Server.Transport = TransportTLS
+	case TransportH2C:
+		config.Server.Transport = TransportH2C
+	default:
+		return nil, fmt.Errorf("invalid server.transport %q: must be %q or %q", config.Server.Transport, TransportTLS, TransportH2C)
 	}
 	if config.Database.Path == "" {
 		config.Database.Path = filepath.Clean("./data/yals.db")

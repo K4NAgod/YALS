@@ -19,17 +19,18 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 )
 
 // buildTLSConfig constructs the TLS configuration used to dial the server. The
 // agent trusts the server if EITHER:
-//   1. the presented certificate is exactly the built-in YALS self-signed cert
-//      (a direct agent↔server link, no certificate setup needed), OR
-//   2. the certificate passes standard CA validation (system roots) for the
-//      connection hostname — i.e. the server is reached through a TLS-terminating
-//      reverse proxy / CDN holding a real, publicly-trusted certificate.
+//  1. the presented certificate is exactly the built-in YALS self-signed cert
+//     (a direct agent↔server link, no certificate setup needed), OR
+//  2. the certificate passes standard CA validation (system roots) for the
+//     connection hostname — i.e. the server is reached through a TLS-terminating
+//     reverse proxy / CDN holding a real, publicly-trusted certificate.
 //
 // This dual trust lets one agent work both directly and behind a public proxy.
 func (c *Client) buildTLSConfig(hostname string) (*tls.Config, error) {
@@ -84,12 +85,16 @@ func (c *Client) ConnectToServer() error {
 		hostname = hostname[:idx]
 	}
 
-	tlsConfig, err := c.buildTLSConfig(hostname)
-	if err != nil {
-		return fmt.Errorf("failed to build TLS config: %w", err)
+	if c.plaintext {
+		// Cleartext HTTP/2 (h2c) to a server running with server.transport: h2c.
+		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	} else {
+		tlsConfig, err := c.buildTLSConfig(hostname)
+		if err != nil {
+			return fmt.Errorf("failed to build TLS config: %w", err)
+		}
+		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
 	}
-	creds := credentials.NewTLS(tlsConfig)
-	opts = append(opts, grpc.WithTransportCredentials(creds))
 	opts = append(opts, grpc.WithDefaultCallOptions(grpc.CallContentSubtype("json")))
 	opts = append(opts, grpc.WithKeepaliveParams(keepalive.ClientParameters{
 		Time:                10 * time.Second,
@@ -97,7 +102,11 @@ func (c *Client) ConnectToServer() error {
 		PermitWithoutStream: true,
 	}))
 
-	logger.Infof("Connecting to server at %s", serverAddr)
+	if c.plaintext {
+		logger.Infof("Connecting to server at %s (plaintext h2c)", serverAddr)
+	} else {
+		logger.Infof("Connecting to server at %s", serverAddr)
+	}
 	conn, err := grpc.Dial(serverAddr, opts...)
 	if err != nil {
 		return fmt.Errorf("failed to connect to server: %w", err)
