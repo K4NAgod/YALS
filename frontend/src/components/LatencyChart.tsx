@@ -42,7 +42,14 @@ function tooltipStyle(x: number, width: number): React.CSSProperties {
     : { left: x + 10 };
 }
 
+// Sub-millisecond latencies (LAN, loopback) need two decimals to be useful.
+function fmtLat(ms: number): string {
+  return ms < 1 ? ms.toFixed(2) : ms.toFixed(1);
+}
+
 function fmtMs(v: number, range: number): string {
+  // Enough decimals that adjacent ticks never print the same value.
+  if (range < 1) return v.toFixed(2);
   return range < 10 ? v.toFixed(1) : Math.round(v).toString();
 }
 
@@ -214,7 +221,7 @@ export function LatencyChart({ points, name }: LatencyChartProps) {
           {chart.xTicks.map((t, i) => (
             <g key={`x${i}`}>
               <line x1={t.x} y1={chart.plotB} x2={t.x} y2={chart.plotB + 4} className="latency-chart-axis" strokeWidth={1} />
-              <text x={t.x} y={chart.plotB + X_LABEL_DY} textAnchor="middle" className="latency-chart-axis-label">
+              <text x={t.x} y={chart.plotB + X_LABEL_DY} textAnchor={i === chart.xTicks.length - 1 ? 'end' : i === 0 ? 'start' : 'middle'} className="latency-chart-axis-label">
                 {fmtTime(t.ts)}
               </text>
             </g>
@@ -281,16 +288,16 @@ export function LatencyChart({ points, name }: LatencyChartProps) {
         >
           <div className="muted">{fmtDateTime(hoverPoint.ts)}</div>
           {hoverPoint.recv > 0
-            ? <div><strong>{hoverPoint.latency_ms.toFixed(1)} ms</strong></div>
+            ? <div><strong>{fmtLat(hoverPoint.latency_ms)} ms</strong></div>
             : <div className="lost">Lost</div>}
         </div>
       )}
 
       {stats && (
         <div className="latency-chart-caption">
-          <span>min {stats.latMin.toFixed(1)} ms</span>
-          <span>avg {stats.latAvg.toFixed(1)} ms</span>
-          <span>max {stats.latMax.toFixed(1)} ms</span>
+          <span>min {fmtLat(stats.latMin)} ms</span>
+          <span>avg {fmtLat(stats.latAvg)} ms</span>
+          <span>max {fmtLat(stats.latMax)} ms</span>
           <span>{stats.valid.length} samples</span>
           {stats.lossCount > 0 && <span className="latency-chart-loss">● {stats.lossCount} lost</span>}
         </div>

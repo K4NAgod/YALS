@@ -31,7 +31,13 @@ interface CommandOption {
   ignore_target: boolean;
 }
 
-const PLACEHOLDER_TEXT = 'Select a command and enter a target above, then press Run.';
+const PLACEHOLDER_TEXT = 'Pick a node and a command, enter a target, then press Run.';
+
+const IP_VERSIONS: { value: IPVersion; label: string }[] = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'ipv4', label: 'IPv4' },
+  { value: 'ipv6', label: 'IPv6' },
+];
 
 function formatDuration(ms: number): string {
   const sec = ms / 1000;
@@ -95,7 +101,7 @@ export const CommandPanel: React.FC<CommandPanelProps> = React.memo(({
   const commandOptions: CommandOption[] = useMemo(() =>
     (commands || []).map((config) => ({
       value: config.name as CommandType,
-      label: config.name.toUpperCase(),
+      label: config.name,
       ignore_target: config.ignore_target || false
     })), [commands]);
 
@@ -146,87 +152,85 @@ export const CommandPanel: React.FC<CommandPanelProps> = React.memo(({
       : output;
 
   return (
-    <div className="command-panel-container">
-      <div className="command-test-container">
+    <div className="lg-main">
+      <section className="card" aria-label="Run a command">
         {!hasCommands ? (
-          <div className="text-center py-6 u-text-muted text-sm">
-            <p>{selectedAgent ? 'This node has no commands configured.' : 'Select a node to see its commands.'}</p>
+          <div className="command-empty">
+            {!isConnected
+              ? 'Connecting to the server…'
+              : selectedAgent
+                ? 'This node has no commands configured.'
+                : 'Select a node to see its commands.'}
           </div>
         ) : (
-          <form className="command-actions-desktop" onSubmit={handleSubmit}>
-            <div className="command-select-row">
-              <div className="command-select-container">
-                <select
-                  value={effectiveCommand ?? ''}
-                  onChange={(e) => setSelectedCommand(e.target.value as CommandType)}
-                  className="command-select"
-                  disabled={controlsDisabled}
-                  aria-label="Command"
-                >
-                  {commandOptions.map((cmd) => (
-                    <option key={cmd.value} value={cmd.value}>
-                      {cmd.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
+          <form className="command-form" onSubmit={handleSubmit}>
+            <select
+              value={effectiveCommand ?? ''}
+              onChange={(e) => setSelectedCommand(e.target.value as CommandType)}
+              className="select"
+              disabled={controlsDisabled}
+              aria-label="Command"
+            >
+              {commandOptions.map((cmd) => (
+                <option key={cmd.value} value={cmd.value}>
+                  {cmd.label}
+                </option>
+              ))}
+            </select>
 
-              <div className="command-select-container">
-                <select
-                  value={ipVersion}
-                  onChange={(e) => setIpVersion(e.target.value as IPVersion)}
-                  className="command-select"
+            <div className="segmented" role="radiogroup" aria-label="IP version">
+              {IP_VERSIONS.map((v) => (
+                <button
+                  key={v.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={ipVersion === v.value}
+                  className={`segmented-item${ipVersion === v.value ? ' active' : ''}`}
+                  onClick={() => setIpVersion(v.value)}
                   disabled={controlsDisabled || !requiresTarget}
-                  aria-label="IP version"
                 >
-                  <option value="auto">Auto</option>
-                  <option value="ipv4">IPv4</option>
-                  <option value="ipv6">IPv6</option>
-                </select>
-              </div>
+                  {v.label}
+                </button>
+              ))}
             </div>
 
-            <div className="command-target-container">
-              <input
-                id="target-desktop"
-                type="text"
-                value={requiresTarget ? target : ''}
-                onChange={(e) => setTarget(e.target.value)}
-                placeholder={requiresTarget ? 'IP address or domain, e.g. 1.1.1.1 or example.com' : 'No target required for this command'}
-                className="command-target-input"
-                disabled={!requiresTarget || controlsDisabled}
-                aria-label="Target"
-                autoComplete="off"
-                autoCapitalize="off"
-                autoCorrect="off"
-                spellCheck={false}
-                inputMode="url"
-                maxLength={256}
-              />
-            </div>
+            <input
+              type="text"
+              value={requiresTarget ? target : ''}
+              onChange={(e) => setTarget(e.target.value)}
+              placeholder={requiresTarget ? 'IP address or hostname, e.g. 1.1.1.1 or example.com' : 'This command takes no target'}
+              className="input command-target"
+              disabled={!requiresTarget || controlsDisabled}
+              aria-label="Target"
+              autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              inputMode="url"
+              enterKeyHint="go"
+              maxLength={256}
+            />
 
-            <div className="command-button-container">
-              <button
-                type="submit"
-                disabled={isRunning ? false : !canRun}
-                className={`command-button ${isRunning ? 'danger' : 'primary'}`}
-              >
-                {isRunning ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                {isRunning ? 'Stop' : 'Run'}
-              </button>
-            </div>
+            <button
+              type="submit"
+              disabled={isRunning ? false : !canRun}
+              className={`btn ${isRunning ? 'btn-danger' : 'btn-primary'}`}
+            >
+              {isRunning ? <Square className="w-3.5 h-3.5" fill="currentColor" /> : <Play className="w-3.5 h-3.5" fill="currentColor" />}
+              {isRunning ? 'Stop' : 'Run'}
+            </button>
           </form>
         )}
-      </div>
+      </section>
 
-      <div className="terminal-container">
+      <section className="terminal" aria-label="Command output">
         <div className="terminal-header">
           <div className="terminal-dots" aria-hidden="true">
-            <div className="terminal-dot red"></div>
-            <div className="terminal-dot yellow"></div>
-            <div className="terminal-dot green"></div>
+            <span className="terminal-dot red" />
+            <span className="terminal-dot yellow" />
+            <span className="terminal-dot green" />
           </div>
-          <div className="terminal-title" title={run.label}>{run.label}</div>
+          <div className="terminal-title" title={run.label}>{run.label || 'output'}</div>
           <div className="terminal-actions">
             <RunStatusPill run={run} />
             <button
@@ -234,7 +238,7 @@ export const CommandPanel: React.FC<CommandPanelProps> = React.memo(({
               className="terminal-action"
               onClick={handleCopy}
               disabled={!hasOutput}
-              title="Copy output"
+              title={copied ? 'Copied' : 'Copy output'}
               aria-label="Copy output"
             >
               {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
@@ -258,7 +262,8 @@ export const CommandPanel: React.FC<CommandPanelProps> = React.memo(({
           autoScroll={isRunning}
           placeholder={output === null}
         />
-      </div>
+      </section>
+      <span className="visually-hidden" aria-live="polite">{run.status === 'idle' || run.status === 'running' ? '' : `Command ${run.status}`}</span>
     </div>
   );
 });

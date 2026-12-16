@@ -29,6 +29,7 @@ export function formatPct(n: number): string {
 }
 
 export function formatUptime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '—';
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
   const m = Math.floor((sec % 3600) / 60);

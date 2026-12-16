@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AlertCircle } from 'lucide-react';
 import { AgentSelector } from '../components/AgentSelector';
 import { CommandPanel, RunInfo } from '../components/CommandPanel';
 import { PageHeader } from '../components/PageHeader';
@@ -102,10 +103,13 @@ export function LookingGlass({ config }: LookingGlassProps) {
       <main className="main-content">
         <div className="container">
           {connectionError && !isConnected && (
-            <div className="banner banner-error" role="alert">{connectionError}</div>
+            <div className="banner banner-error" role="alert">
+              <AlertCircle className="w-4 h-4" aria-hidden="true" />
+              <span>{connectionError}</span>
+            </div>
           )}
-          <div className="grid-container">
-            <div className="agent-panel-container">
+          <div className="lg-grid">
+            <aside className="lg-sidebar">
               <AgentSelector
                 groups={groups}
                 selectedAgent={selectedAgent}
@@ -113,21 +117,19 @@ export function LookingGlass({ config }: LookingGlassProps) {
                 disabled={isRunning}
                 loading={!isConnected && !connectionError}
               />
-            </div>
+            </aside>
 
-            <div className="command-panel-container">
-              <CommandPanel
-                selectedAgent={selectedAgent}
-                isConnected={isConnected}
-                isRunning={isRunning}
-                run={run}
-                output={output}
-                commands={commands}
-                onExecuteCommand={handleExecuteCommand}
-                onStopCommand={handleStopCommand}
-                onClearOutput={handleClear}
-              />
-            </div>
+            <CommandPanel
+              selectedAgent={selectedAgent}
+              isConnected={isConnected}
+              isRunning={isRunning}
+              run={run}
+              output={output}
+              commands={commands}
+              onExecuteCommand={handleExecuteCommand}
+              onStopCommand={handleStopCommand}
+              onClearOutput={handleClear}
+            />
           </div>
         </div>
       </main>

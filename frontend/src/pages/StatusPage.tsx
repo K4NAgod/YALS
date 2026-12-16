@@ -1,4 +1,5 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
+import { AlertCircle, ArrowDown, ArrowUp } from 'lucide-react';
 import { CustomConfig } from '../hooks/useCustomConfig';
 import { useYalsClient } from '../hooks/useYalsClient';
 import { usePolling } from '../hooks/usePolling';
@@ -12,30 +13,37 @@ interface StatusPageProps {
   config: CustomConfig;
 }
 
+function meterLevel(pct: number): string {
+  if (pct >= 90) return ' danger';
+  if (pct >= 80) return ' warn';
+  return '';
+}
+
 function MetricBar({ label, value, used, total }: { label: string; value: number; used?: number; total?: number }) {
+  const pct = Math.min(Math.max(Number.isFinite(value) ? value : 0, 0), 100);
   return (
-    <div className="status-metric">
-      <div className="status-metric-head">
+    <div className="metric">
+      <div className="metric-head">
         <span>{label}</span>
-        <span>{formatPct(value)}</span>
+        <span className="metric-sub">
+          {used !== undefined && total !== undefined && `${formatBytes(used)} / ${formatBytes(total)} · `}
+          <span className="metric-value">{formatPct(pct)}</span>
+        </span>
       </div>
-      <div className="status-bar">
-        <div className="status-bar-fill" style={{ width: `${Math.min(Math.max(value, 0), 100)}%` }} />
+      <div className="meter" role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)}>
+        <div className={`meter-fill${meterLevel(pct)}`} style={{ width: `${pct}%` }} />
       </div>
-      {used !== undefined && total !== undefined && (
-        <div className="status-metric-sub">{formatBytes(used)} / {formatBytes(total)}</div>
-      )}
     </div>
   );
 }
 
 function StatusCardSkeleton() {
   return (
-    <div className="status-card status-card-skeleton" aria-hidden="true">
-      <div className="skeleton-line" />
-      <div className="skeleton-bar" />
-      <div className="skeleton-bar" />
-      <div className="skeleton-bar" />
+    <div className="card status-card status-card-skeleton" aria-hidden="true">
+      <div className="skeleton skeleton-line" />
+      <div className="skeleton skeleton-bar" />
+      <div className="skeleton skeleton-bar" />
+      <div className="skeleton skeleton-bar" />
     </div>
   );
 }
@@ -46,31 +54,44 @@ function StatusCard({ item }: { item: StatusItem }) {
   const diskPct = m && m.disk_total > 0 ? (m.disk_used / m.disk_total) * 100 : 0;
 
   return (
-    <div className={`status-card ${item.online ? '' : 'is-offline'}`}>
+    <article className={`card status-card${item.online ? '' : ' is-offline'}`}>
       <div className="status-card-head">
-        <span className={`status-dot ${item.online ? 'online' : 'offline'}`}>{item.name}</span>
-        {item.group && <span className="status-card-group">{item.group}</span>}
+        <div className="min-w-0">
+          <div className="status-card-name">
+            <span className={`status-indicator${item.online ? ' online' : ''}`} aria-hidden="true" />
+            <h3 title={item.name}>{item.name}</h3>
+          </div>
+          <div className="status-card-sub">
+            {item.online ? (m ? `Up ${formatUptime(m.uptime_sec)}` : 'Online') : 'Offline'}
+          </div>
+        </div>
+        {item.group && <span className="chip">{item.group}</span>}
       </div>
 
       {!item.online || !m ? (
-        <p className="status-card-empty">{item.online ? 'Awaiting metrics…' : 'Offline'}</p>
+        <p className="status-card-empty">{item.online ? 'Awaiting metrics…' : 'Node is offline'}</p>
       ) : (
         <>
-          <MetricBar label="CPU" value={m.cpu_percent} />
-          <MetricBar label="Memory" value={memPct} used={m.mem_used} total={m.mem_total} />
-          <MetricBar label="Disk" value={diskPct} used={m.disk_used} total={m.disk_total} />
-          <div className="status-net">
-            <span title="Upload bandwidth">↑ {formatBps(m.net_up_rate)}</span>
-            <span title="Download bandwidth">↓ {formatBps(m.net_down_rate)}</span>
+          <div>
+            <MetricBar label="CPU" value={m.cpu_percent} />
+            <MetricBar label="Memory" value={memPct} used={m.mem_used} total={m.mem_total} />
+            <MetricBar label="Disk" value={diskPct} used={m.disk_used} total={m.disk_total} />
           </div>
-          <div className="status-net-total">
-            <span title="Total uploaded">↑ {formatBytes(m.net_up_total)}</span>
-            <span title="Total downloaded">↓ {formatBytes(m.net_down_total)}</span>
-            <span className="status-uptime" title="Uptime">{formatUptime(m.uptime_sec)}</span>
+          <div className="status-net">
+            <div className="status-net-item">
+              <span className="status-net-label"><ArrowUp className="w-3 h-3" aria-hidden="true" />Upload</span>
+              <span className="status-net-rate">{formatBps(m.net_up_rate)}</span>
+              <span className="status-net-total" title="Total uploaded">{formatBytes(m.net_up_total)} total</span>
+            </div>
+            <div className="status-net-item">
+              <span className="status-net-label"><ArrowDown className="w-3 h-3" aria-hidden="true" />Download</span>
+              <span className="status-net-rate">{formatBps(m.net_down_rate)}</span>
+              <span className="status-net-total" title="Total downloaded">{formatBytes(m.net_down_total)} total</span>
+            </div>
           </div>
         </>
       )}
-    </div>
+    </article>
   );
 }
 
@@ -82,7 +103,13 @@ export function StatusPage({ config }: StatusPageProps) {
 
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
 
+  const inFlight = useRef(false);
+
   const load = useCallback(() => {
+    // Skip a tick while the previous request is still pending, so slow
+    // responses cannot pile up or land out of order.
+    if (inFlight.current) return;
+    inFlight.current = true;
     fetchStatus()
       .then((data) => {
         setItems(data);
@@ -95,6 +122,9 @@ export function StatusPage({ config }: StatusPageProps) {
         // doesn't flicker back to an empty/error state mid-refresh.
         setError(getErrorMessage(e));
         setLoading(false);
+      })
+      .finally(() => {
+        inFlight.current = false;
       });
   }, [fetchStatus]);
 
@@ -112,18 +142,29 @@ export function StatusPage({ config }: StatusPageProps) {
       <PageHeader config={config} active="status" />
       <main className="main-content">
         <div className="container">
-          <div className="page-toolbar">
-            <span className="text-sm u-text-muted">
-              {items.length > 0 ? `${onlineCount} of ${items.length} nodes online` : '\u00a0'}
-            </span>
-            {updatedAt && (
-              <span className="last-updated" title={updatedAt.toLocaleString()}>
-                {error ? 'Update failed · showing data from ' : 'Updated '}{updatedAt.toLocaleTimeString()}
-              </span>
-            )}
+          <div className="page-heading">
+            <div>
+              <h2>Node status</h2>
+              <p>Live resource usage reported by each node.</p>
+            </div>
+            <div className="summary">
+              {items.length > 0 && (
+                <span className="chip success tabular">{onlineCount} / {items.length} online</span>
+              )}
+              {updatedAt && (
+                <span className="last-updated" title={updatedAt.toLocaleString()}>
+                  {error ? 'Update failed · last data ' : 'Updated '}{updatedAt.toLocaleTimeString()}
+                </span>
+              )}
+            </div>
           </div>
-          {showError && <div className="banner banner-error" role="alert">{error}</div>}
-          {showEmpty && <p className="text-sm u-text-muted">No agents registered yet.</p>}
+          {showError && (
+            <div className="banner banner-error" role="alert">
+              <AlertCircle className="w-4 h-4" aria-hidden="true" />
+              <span>{error}</span>
+            </div>
+          )}
+          {showEmpty && <div className="card empty-state">No agents registered yet.</div>}
           <div className="status-grid">
             {showSkeletons
               ? Array.from({ length: 3 }).map((_, i) => <StatusCardSkeleton key={i} />)

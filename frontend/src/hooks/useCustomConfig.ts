@@ -5,49 +5,47 @@ export interface CustomConfig {
   footerRightText: string;
   faviconPath: string;
   logoPath: string;
-  backgroundColor: string;
 }
 
 const defaultConfig: CustomConfig = {
   pageTitle: 'Yet Another Looking Glass',
-  footerRightText: '© 2026 K4NAgod',
+  footerRightText: '',
   faviconPath: '',
   logoPath: '',
-  backgroundColor: '#ffffff'
 };
 
+// Only accept string values for known keys, so a malformed config.json cannot
+// inject objects/arrays into places that render them.
+function sanitize(data: unknown): Partial<CustomConfig> {
+  if (!data || typeof data !== 'object') return {};
+  const out: Partial<CustomConfig> = {};
+  for (const key of Object.keys(defaultConfig) as (keyof CustomConfig)[]) {
+    const v = (data as Record<string, unknown>)[key];
+    if (typeof v === 'string') out[key] = v.trim();
+  }
+  return out;
+}
+
+// useCustomConfig returns the defaults immediately and merges /custom/config.json
+// once it arrives, so the app never blocks its first paint on this request.
 export const useCustomConfig = () => {
   const [config, setConfig] = useState<CustomConfig>(defaultConfig);
   const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<Error | null>(null);
 
   useEffect(() => {
-    const loadConfig = async () => {
-      try {
-        const response = await fetch('/custom/config.json');
-
-        if (!response.ok) {
-          throw new Error(`Failed to load custom config: ${response.status}`);
-        }
-
-        const data = await response.json();
-        const mergedConfig: CustomConfig = {
-          ...defaultConfig,
-          ...data
-        };
-
-        setConfig(mergedConfig);
-        setError(null);
-      } catch (err) {
+    const controller = new AbortController();
+    fetch('/custom/config.json', { signal: controller.signal, headers: { Accept: 'application/json' } })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((data: unknown) => setConfig({ ...defaultConfig, ...sanitize(data) }))
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
         console.warn('Failed to load custom config, using defaults:', err);
-        setError(err instanceof Error ? err : new Error('Unknown error'));
-      } finally {
-        setIsLoading(false);
-      }
-    };
-
-    loadConfig();
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setIsLoading(false);
+      });
+    return () => controller.abort();
   }, []);
 
-  return { config, isLoading, error };
+  return { config, isLoading };
 };

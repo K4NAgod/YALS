@@ -18,7 +18,7 @@ export function ThemeToggle({ className }: ThemeToggleProps) {
       title={`Switch to ${next} mode`}
       aria-label={`Switch to ${next} mode`}
     >
-      {resolved === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+      {resolved === 'dark' ? <Sun className="w-[18px] h-[18px]" /> : <Moon className="w-[18px] h-[18px]" />}
     </button>
   );
 }

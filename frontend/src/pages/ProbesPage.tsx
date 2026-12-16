@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown } from 'lucide-react';
+import { AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, ChevronDown } from 'lucide-react';
 import { CustomConfig } from '../hooks/useCustomConfig';
 import { useYalsClient } from '../hooks/useYalsClient';
 import { usePolling } from '../hooks/usePolling';
@@ -51,7 +51,10 @@ export function ProbesPage({ config }: ProbesPageProps) {
   const [agents, setAgents] = useState<string[]>([]);
   const [agent, setAgent] = useState('');
   const [windowSel, setWindowSel] = useState('1h');
-  const [rows, setRows] = useState<ProbeRow[]>([]);
+  const [metaLoaded, setMetaLoaded] = useState(false);
+  // Rows are stored with the agent|window they belong to, so a previous
+  // selection's data is never presented as the current one's.
+  const [data, setData] = useState<{ agent: string; window: string; rows: ProbeRow[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Per-row expandable latency chart: which targets are open, and their lazily
@@ -100,7 +103,8 @@ export function ProbesPage({ config }: ProbesPageProps) {
         setAgents(meta.agents);
         setAgent((cur) => cur || meta.agents[0] || '');
       })
-      .catch((e) => setError(getErrorMessage(e)));
+      .catch((e) => setError(getErrorMessage(e)))
+      .finally(() => setMetaLoaded(true));
   }, [fetchProbesMeta]);
 
   // The agent|window the page currently shows; responses for an older
@@ -114,7 +118,7 @@ export function ProbesPage({ config }: ProbesPageProps) {
       .then((res) => {
         // Ignore a slow response for a previous agent/window selection.
         if (selectionRef.current !== requested) return;
-        setRows(res.rows || []);
+        setData({ agent, window: windowSel, rows: res.rows || [] });
         setError(null);
       })
       .catch((e) => setError(getErrorMessage(e)));
@@ -166,21 +170,32 @@ export function ProbesPage({ config }: ProbesPageProps) {
   }, [refreshSeries]);
   usePolling(refreshSeries, 15000, expanded.size > 0, false);
 
+  // Same agent, different window: keep showing the old numbers (dimmed) until
+  // the new ones arrive. Different agent: show a loading state instead.
+  const rows = useMemo(() => (data && data.agent === agent ? data.rows : []), [data, agent]);
+  const isStale = !!data && data.agent === agent && data.window !== windowSel;
+  const isLoadingRows = !!agent && (!data || data.agent !== agent);
+
   // Target labels are the same for every agent (one shared targets.yaml), so the
   // option sets are stable as the selected agent changes.
   const locations = useMemo(() => distinct(rows, (r) => r.location), [rows]);
   const isps = useMemo(() => distinct(rows, (r) => r.isp), [rows]);
   const protocols = useMemo(() => distinct(rows, (r) => r.protocol), [rows]);
 
+  // A filter value that no longer exists in the data falls back to "all".
+  const locSel = locations.includes(locationFilter) ? locationFilter : 'all';
+  const ispSel = isps.includes(ispFilter) ? ispFilter : 'all';
+  const protoSel = protocols.includes(protocolFilter) ? protocolFilter : 'all';
+
   const visibleRows = useMemo(
     () =>
       rows.filter(
         (r) =>
-          (locationFilter === 'all' || r.location === locationFilter) &&
-          (ispFilter === 'all' || r.isp === ispFilter) &&
-          (protocolFilter === 'all' || r.protocol === protocolFilter)
+          (locSel === 'all' || r.location === locSel) &&
+          (ispSel === 'all' || r.isp === ispSel) &&
+          (protoSel === 'all' || r.protocol === protoSel)
       ),
-    [rows, locationFilter, ispFilter, protocolFilter]
+    [rows, locSel, ispSel, protoSel]
   );
 
   const sortedRows = useMemo(() => {
@@ -196,69 +211,98 @@ export function ProbesPage({ config }: ProbesPageProps) {
     });
   }, [visibleRows, sortKey, sortDir]);
 
+  const ms = (has: boolean, v: number) => (has ? `${v < 1 ? v.toFixed(2) : v.toFixed(1)} ms` : '—');
+  const emptyMessage = !metaLoaded || isLoadingRows
+    ? 'Loading probe data…'
+    : agents.length === 0
+      ? 'No agents are reporting probe data yet.'
+      : rows.length === 0
+        ? 'No probe data yet for this agent.'
+        : 'No targets match the selected filters.';
+
   return (
     <div className="app-container">
       <PageHeader config={config} active="probes" />
       <main className="main-content">
         <div className="container">
-          <div className="probes-toolbar">
-            <div className="probes-toolbar-left">
-              <select value={agent} onChange={(e) => setAgent(e.target.value)} className="command-select" aria-label="Agent">
-                {agents.length === 0 && <option value="">No agents</option>}
+          <div className="page-heading">
+            <div>
+              <h2>Probes</h2>
+              <p>Latency and packet loss from each node to the monitoring targets.</p>
+            </div>
+          </div>
+
+          <div className="toolbar">
+            <div className="toolbar-group">
+              <select value={agent} onChange={(e) => setAgent(e.target.value)} className="select" aria-label="Agent" disabled={agents.length === 0}>
+                {agents.length === 0 && <option value="">{metaLoaded ? 'No agents' : 'Loading…'}</option>}
                 {agents.map((a) => (
                   <option key={a} value={a}>{a}</option>
                 ))}
               </select>
-              <select value={locationFilter} onChange={(e) => setLocationFilter(e.target.value)} className="command-select" aria-label="Location">
-                <option value="all">All Locations</option>
+              <select value={locSel} onChange={(e) => setLocationFilter(e.target.value)} className="select" aria-label="Location">
+                <option value="all">All locations</option>
                 {locations.map((v) => (
                   <option key={v} value={v}>{v}</option>
                 ))}
               </select>
-              <select value={ispFilter} onChange={(e) => setIspFilter(e.target.value)} className="command-select" aria-label="ISP">
+              <select value={ispSel} onChange={(e) => setIspFilter(e.target.value)} className="select" aria-label="ISP">
                 <option value="all">All ISPs</option>
                 {isps.map((v) => (
                   <option key={v} value={v}>{v}</option>
                 ))}
               </select>
-              <select value={protocolFilter} onChange={(e) => setProtocolFilter(e.target.value)} className="command-select" aria-label="Protocol">
-                <option value="all">All Protocols</option>
+              <select value={protoSel} onChange={(e) => setProtocolFilter(e.target.value)} className="select" aria-label="Protocol">
+                <option value="all">All protocols</option>
                 {protocols.map((v) => (
                   <option key={v} value={v}>{v}</option>
                 ))}
               </select>
             </div>
-            <div className="probes-windows" role="group" aria-label="Time window">
+            <div className="segmented" role="radiogroup" aria-label="Time window">
               {WINDOWS.map((w) => (
-                <button key={w} type="button" className={`probes-window ${windowSel === w ? 'active' : ''}`} aria-pressed={windowSel === w} onClick={() => setWindowSel(w)}>
+                <button
+                  key={w}
+                  type="button"
+                  role="radio"
+                  className={`segmented-item${windowSel === w ? ' active' : ''}`}
+                  aria-checked={windowSel === w}
+                  onClick={() => setWindowSel(w)}
+                >
                   {w}
                 </button>
               ))}
             </div>
           </div>
 
-          {error && <div className="banner banner-error" role="alert">{error}</div>}
+          {error && (
+            <div className="banner banner-error" role="alert">
+              <AlertCircle className="w-4 h-4" aria-hidden="true" />
+              <span>{error}</span>
+            </div>
+          )}
 
-          <div className="control-table-wrap" ref={wrapRef}>
-            <table className="control-table">
+          <div className="table-wrap" ref={wrapRef} aria-busy={isLoadingRows || isStale}>
+            <table className={`table${isStale ? ' opacity-60' : ''}`}>
               <thead>
                 <tr>
                   <th>Target</th>
                   <th>Location</th>
                   <th>ISP</th>
                   <th>Protocol</th>
-                  {([['latest', 'Latest'], ['avg', 'Avg'], ['worst', 'Worst'], ['jitter', 'Jitter'], ['loss', 'Loss']] as [SortKey, string][]).map(([key, label]) => (
-                    <th
-                      key={key}
-                      className="probes-th-sortable"
-                      aria-sort={sortKey === key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
-                    >
-                      <button type="button" className="th-sort-button" onClick={() => toggleSort(key)} title={`Sort by ${label}`}>
-                        {label}{sortKey === key ? (sortDir === 'asc' ? ' ▲' : ' ▼') : ''}
-                      </button>
-                    </th>
-                  ))}
-                  <th aria-label="Expand"></th>
+                  {([['latest', 'Latest'], ['avg', 'Avg'], ['worst', 'Worst'], ['jitter', 'Jitter'], ['loss', 'Loss']] as [SortKey, string][]).map(([key, label]) => {
+                    const active = sortKey === key;
+                    const Icon = !active ? ArrowUpDown : sortDir === 'asc' ? ArrowUp : ArrowDown;
+                    return (
+                      <th key={key} aria-sort={active ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                        <button type="button" className={`th-sort-button${active ? ' active' : ''}`} onClick={() => toggleSort(key)} title={`Sort by ${label}`}>
+                          {label}
+                          <Icon className={`w-3 h-3${active ? '' : ' opacity-40'}`} aria-hidden="true" />
+                        </button>
+                      </th>
+                    );
+                  })}
+                  <th><span className="visually-hidden">Chart</span></th>
                 </tr>
               </thead>
               <tbody>
@@ -267,25 +311,25 @@ export function ProbesPage({ config }: ProbesPageProps) {
                   const rowSeries = series[`${agent}|${windowSel}|${r.name}`];
                   return (
                     <Fragment key={r.name}>
-                      <tr>
-                        <td className="font-medium u-text">{r.name}</td>
-                        <td>{r.location || '—'}</td>
-                        <td>{r.isp || '—'}</td>
-                        <td>{r.protocol === 'TCP' ? `TCP:${r.port}` : (r.protocol || '—')}</td>
-                        <td>{r.has_latest ? `${r.latest_ms.toFixed(1)} ms` : '—'}</td>
-                        <td>{r.has_avg ? `${r.avg_ms.toFixed(1)} ms` : '—'}</td>
-                        <td>{r.has_worst ? `${r.worst_ms.toFixed(1)} ms` : '—'}</td>
-                        <td>{r.has_jitter ? `${r.jitter_ms.toFixed(1)} ms` : '—'}</td>
-                        <td>{r.has_data ? <span className={lossClass(r.loss_pct)}>{r.loss_pct.toFixed(0)}%</span> : '—'}</td>
+                      <tr className="row-hover">
+                        <td className="font-medium">{r.name}</td>
+                        <td className="u-text-muted">{r.location || '—'}</td>
+                        <td className="u-text-muted">{r.isp || '—'}</td>
+                        <td><span className="chip mono">{r.protocol === 'TCP' ? `TCP:${r.port}` : (r.protocol || '—')}</span></td>
+                        <td className="num">{ms(r.has_latest, r.latest_ms)}</td>
+                        <td className="num">{ms(r.has_avg, r.avg_ms)}</td>
+                        <td className="num">{ms(r.has_worst, r.worst_ms)}</td>
+                        <td className="num">{ms(r.has_jitter, r.jitter_ms)}</td>
+                        <td className="num">{r.has_data ? <span className={lossClass(r.loss_pct)}>{r.loss_pct.toFixed(0)}%</span> : '—'}</td>
                         <td>
                           <button
                             type="button"
-                            className="probes-expand-button"
+                            className="row-action"
                             onClick={() => toggleExpand(r.name)}
-                            aria-label={isOpen ? 'Hide latency chart' : 'Show latency chart'}
+                            aria-label={isOpen ? `Hide latency chart for ${r.name}` : `Show latency chart for ${r.name}`}
                             aria-expanded={isOpen}
                           >
-                            <ChevronDown className={`probes-expand-icon w-4 h-4 ${isOpen ? 'open' : ''}`} />
+                            <ChevronDown className="w-4 h-4" />
                           </button>
                         </td>
                       </tr>
@@ -305,9 +349,7 @@ export function ProbesPage({ config }: ProbesPageProps) {
                 })}
                 {sortedRows.length === 0 && (
                   <tr>
-                    <td colSpan={10} className="control-table-empty">
-                      {rows.length === 0 ? 'No probe data yet for this agent.' : 'No targets match the selected filters.'}
-                    </td>
+                    <td colSpan={10} className="table-empty">{emptyMessage}</td>
                   </tr>
                 )}
               </tbody>

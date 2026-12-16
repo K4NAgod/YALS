@@ -5,17 +5,16 @@ export default {
   darkMode: ['selector', '[data-theme="dark"]'],
   theme: {
     extend: {
-      // Unify the utility-class corner radii (rounded, rounded-md, rounded-lg…)
-      // onto the same --radius token the hand-written CSS uses, so JSX that
-      // leans on Tailwind matches the rest of the app. full/none keep defaults.
+      fontFamily: {
+        sans: ['var(--font-sans)'],
+        mono: ['var(--font-mono)'],
+      },
       borderRadius: {
-        sm: 'var(--radius)',
+        sm: 'var(--radius-sm)',
         DEFAULT: 'var(--radius)',
         md: 'var(--radius)',
-        lg: 'var(--radius)',
-        xl: 'var(--radius)',
-        '2xl': 'var(--radius)',
-        '3xl': 'var(--radius)',
+        lg: 'var(--radius-lg)',
+        xl: 'var(--radius-xl)',
       },
     },
   },
