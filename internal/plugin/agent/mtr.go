@@ -2,7 +2,6 @@ package agent
 
 import (
 	"YALS/internal/plugin"
-	"bufio"
 	"context"
 	"fmt"
 	"math"
@@ -11,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // MTRPlugin implements the MTR network diagnostic plugin
@@ -70,7 +70,9 @@ func (p *MTRPlugin) Execute(target string) (string, error) {
 	err := p.ExecuteStreaming(target, func(data string, isError bool, isComplete bool) {
 		mutex.Lock()
 		defer mutex.Unlock()
-		if !isError && !isComplete {
+		// Each update is a full table; keep only the final one.
+		if !isError && isComplete {
+			output.Reset()
 			output.WriteString(data)
 		}
 	})
@@ -128,68 +130,63 @@ func (p *MTRPlugin) runStreamingMTR(target string, callback plugin.StreamingCall
 	return p.runStreamingMTRWithContext(ctx, cmd, target, callback)
 }
 
-// runStreamingMTRWithContext runs MTR with context and streams results
+// mtrUpdateInterval throttles intermediate table updates: mtr prints a raw
+// line per probe, and re-sending the whole table for each one is wasteful.
+const mtrUpdateInterval = 150 * time.Millisecond
+
+// runStreamingMTRWithContext runs MTR with context and streams results.
+//
+// The raw output is fed through a plugin.LineWriter set as cmd.Stdout, so
+// cmd.Wait() returns only after every line has been parsed. (Reading a
+// StdoutPipe in a goroutine while Wait runs lets Wait close the pipe before the
+// last lines are read, which cut the final table short.) All callbacks happen
+// before the final one; nothing is reported after completion.
 func (p *MTRPlugin) runStreamingMTRWithContext(ctx context.Context, cmd *exec.Cmd, target string, callback plugin.StreamingCallback) error {
-	// Get stdout pipe
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("failed to create stdout pipe: %v", err)
-	}
-
-	// Start the command
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("failed to start mtr command: %v", err)
-	}
-
-	// Create result structure
 	result := &MTRResult{
 		Target: target,
 		Hops:   make(map[int]*MTRHop),
 	}
 
-	// Read output line by line and parse
-	scanner := bufio.NewScanner(stdout)
-
-	go func() {
-		for scanner.Scan() {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-				line := scanner.Text()
-				p.processRawLine(result, line)
-
-				// Send updates immediately for each new line
-				output := p.formatMTRResult(result)
-				callback(output, false, false)
-			}
+	var mu sync.Mutex
+	finished := false
+	var lastUpdate time.Time
+	lines := plugin.NewLineWriter(func(line string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if finished {
+			return
 		}
-	}()
-
-	// Wait for command to complete or context to be cancelled
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
-
-	select {
-	case <-ctx.Done():
-		// Command was cancelled
-		if cmd.Process != nil {
-			cmd.Process.Kill()
+		p.processRawLine(result, line)
+		if now := time.Now(); now.Sub(lastUpdate) >= mtrUpdateInterval {
+			lastUpdate = now
+			callback(p.formatMTRResult(result), false, false)
 		}
+	})
+	cmd.Stdout = lines
+	// If a child process keeps stdout open after mtr exits, stop waiting for it
+	// after a short grace period.
+	cmd.WaitDelay = 2 * time.Second
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start mtr command: %v", err)
+	}
+	waitErr := cmd.Wait() // returns after all output was written to lines
+	lines.Flush()
+
+	mu.Lock()
+	finished = true
+	output := p.formatMTRResult(result)
+	mu.Unlock()
+
+	if ctx.Err() != nil {
 		callback("MTR execution cancelled", false, true)
 		return nil
-	case err := <-done:
-		// Command completed
-		if err != nil {
-			return fmt.Errorf("mtr command failed: %v", err)
-		}
-		// Send final results with completion flag
-		output := p.formatMTRResult(result)
-		callback(output, false, true)
-		return nil
 	}
+	if waitErr != nil {
+		return fmt.Errorf("mtr command failed: %v", waitErr)
+	}
+	callback(output, false, true)
+	return nil
 }
 
 // processRawLine processes a single line of MTR raw output

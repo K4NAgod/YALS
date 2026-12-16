@@ -1,9 +1,11 @@
 package plugin
 
 import (
+	"bytes"
 	"fmt"
 	"os/exec"
 	"strings"
+	"sync"
 )
 
 // GetPluginDescription returns the description for a plugin from configuration
@@ -149,4 +151,50 @@ func (m *Manager) UnregisterActiveCommand(commandID string) {
 	m.commandsLock.Lock()
 	defer m.commandsLock.Unlock()
 	delete(m.activeCommands, commandID)
+}
+
+// LineWriter is an io.Writer that splits what a process writes into lines and
+// hands each complete line (without the trailing "\n" or "\r\n") to fn.
+//
+// Use it as cmd.Stdout instead of reading cmd.StdoutPipe() in a goroutine:
+// exec copies the output itself and cmd.Wait() only returns once all of it has
+// been written here, so the last lines can never be lost to Wait closing the
+// pipe. Call Flush after Wait to deliver a final line that lacks a newline.
+type LineWriter struct {
+	mu      sync.Mutex
+	pending []byte
+	fn      func(line string)
+}
+
+// NewLineWriter returns a LineWriter that calls fn for every line.
+func NewLineWriter(fn func(line string)) *LineWriter {
+	return &LineWriter{fn: fn}
+}
+
+func (w *LineWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.pending = append(w.pending, p...)
+	for {
+		i := bytes.IndexByte(w.pending, '\n')
+		if i < 0 {
+			break
+		}
+		w.fn(strings.TrimSuffix(string(w.pending[:i]), "\r"))
+		w.pending = w.pending[i+1:]
+	}
+	if len(w.pending) == 0 {
+		w.pending = nil
+	}
+	return len(p), nil
+}
+
+// Flush delivers a trailing partial line, if any.
+func (w *LineWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.pending) > 0 {
+		w.fn(strings.TrimSuffix(string(w.pending), "\r"))
+		w.pending = nil
+	}
 }

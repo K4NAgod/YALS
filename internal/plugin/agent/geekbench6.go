@@ -2,8 +2,6 @@ package agent
 
 import (
 	"YALS/internal/plugin"
-	"bufio"
-	"bytes"
 	"context"
 	"fmt"
 	"os/exec"
@@ -15,10 +13,9 @@ import (
 
 // GeekBench6Plugin implements the GeekBench 6 CPU benchmark plugin
 type GeekBench6Plugin struct {
-	mutex         sync.RWMutex
-	lastResult    *GeekBench6Result
-	isRunning     bool
-	animationStop chan bool
+	mutex      sync.RWMutex
+	lastResult *GeekBench6Result
+	isRunning  bool
 }
 
 // GeekBench6Result represents the result of a GeekBench 6 benchmark
@@ -62,7 +59,7 @@ func (p *GeekBench6Plugin) CheckQueueLimit() (bool, string) {
 	if p.isRunning {
 		message := "This command has reached its execution limit. Please try again later.\n"
 		if p.lastResult != nil {
-			message += p.formatLastResult()
+			message += p.formatPreviousResult(p.lastResult)
 		}
 		return false, message
 	}
@@ -71,13 +68,43 @@ func (p *GeekBench6Plugin) CheckQueueLimit() (bool, string) {
 }
 
 // stopAnimation stops the loading animation
-func (p *GeekBench6Plugin) stopAnimation() {
-	if p.animationStop != nil {
-		select {
-		case p.animationStop <- true:
-		default:
+// startSpinner sends a "please wait" frame every 200ms until the returned stop
+// function is called. stop blocks until the spinner goroutine has exited, so
+// no frame can be delivered after it returns (a late frame would replace the
+// final result in the client), and it is safe to call more than once.
+func (p *GeekBench6Plugin) startSpinner(callback plugin.StreamingCallback, lastResult *GeekBench6Result) (stop func()) {
+	frame := func(suffix string) string {
+		message := "We are processing your request, please wait for about 3 minutes" + suffix + "\n"
+		if lastResult != nil {
+			message += p.formatPreviousResult(lastResult)
 		}
-		p.animationStop = nil
+		return message
+	}
+	callback(frame("..."), false, false)
+
+	quit := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		frames := []string{"|", "/", "-", "\\"}
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for i := 0; ; i = (i + 1) % len(frames) {
+			select {
+			case <-quit:
+				return
+			case <-ticker.C:
+				callback(frame(" "+frames[i]), false, false)
+			}
+		}
+	}()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(quit)
+			<-done
+		})
 	}
 }
 
@@ -108,7 +135,7 @@ func (p *GeekBench6Plugin) executeInternal(ctx context.Context, callback plugin.
 	if p.isRunning {
 		output := "This command has reached its execution limit. Please try again later.\n"
 		if p.lastResult != nil {
-			output += p.formatLastResult()
+			output += p.formatPreviousResult(p.lastResult)
 		}
 		p.mutex.Unlock()
 
@@ -147,41 +174,11 @@ func (p *GeekBench6Plugin) executeInternal(ctx context.Context, callback plugin.
 		return "", err
 	}
 
+	stopSpinner := func() {}
 	if callback != nil {
-		// Create a channel to stop the animation
-		stopChan := make(chan bool, 1)
-
-		// Start animation goroutine
-		go func() {
-			frames := []string{"|", "/", "-", "\\"}
-			frameIndex := 0
-			ticker := time.NewTicker(200 * time.Millisecond)
-			defer ticker.Stop()
-
-			for {
-				select {
-				case <-stopChan:
-					return
-				case <-ticker.C:
-					message := fmt.Sprintf("We are processing your request, please wait for about 3 minutes %s\n", frames[frameIndex])
-					if lastResult != nil {
-						message += p.formatLastResult()
-					}
-					callback(message, false, false)
-					frameIndex = (frameIndex + 1) % len(frames)
-				}
-			}
-		}()
-
-		// Send initial message
-		initialMessage := "We are processing your request, please wait for about 3 minutes...\n"
-		if lastResult != nil {
-			initialMessage += p.formatLastResult()
-		}
-		callback(initialMessage, false, false)
-
-		// Store stopChan for later use (will be closed when command completes)
-		p.animationStop = stopChan
+		stopSpinner = p.startSpinner(callback, lastResult)
+		// Whatever path ends the run, the spinner stops before we return.
+		defer stopSpinner()
 	}
 
 	cmd := exec.CommandContext(ctx, commandPath, "--single-core", "--no-upload")
@@ -193,7 +190,7 @@ func (p *GeekBench6Plugin) executeInternal(ctx context.Context, callback plugin.
 	}
 
 	if callback != nil {
-		return p.executeStreaming(ctx, cmd, callback)
+		return p.executeStreaming(ctx, cmd, callback, stopSpinner)
 	}
 	return p.executeNonStreaming(cmd)
 }
@@ -216,83 +213,71 @@ func (p *GeekBench6Plugin) executeNonStreaming(cmd *exec.Cmd) (string, error) {
 	return "GeekBench 6 execution completed but failed to parse results", nil
 }
 
-// executeStreaming handles streaming execution
-func (p *GeekBench6Plugin) executeStreaming(ctx context.Context, cmd *exec.Cmd, callback plugin.StreamingCallback) (string, error) {
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		callback(fmt.Sprintf("Failed to create stdout pipe: %v", err), true, true)
-		return "", err
-	}
+// executeStreaming handles streaming execution. Output is collected through a
+// plugin.LineWriter set as cmd.Stdout, so cmd.Wait() returns only after every
+// line has been captured; the spinner is stopped before the final callback.
+func (p *GeekBench6Plugin) executeStreaming(ctx context.Context, cmd *exec.Cmd, callback plugin.StreamingCallback, stopSpinner func()) (string, error) {
+	var mu sync.Mutex
+	var outputBuffer strings.Builder
+	finished := false
+	lines := plugin.NewLineWriter(func(line string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if finished {
+			return
+		}
+		outputBuffer.WriteString(line)
+		outputBuffer.WriteByte('\n')
+		// Send progress updates for key lines
+		if strings.Contains(line, "Running") ||
+			strings.Contains(line, "Benchmark") ||
+			strings.Contains(line, "Score") {
+			callback(fmt.Sprintf("Progress: %s", line), false, false)
+		}
+	})
+	cmd.Stdout = lines
+	cmd.WaitDelay = 2 * time.Second
 
 	if err := cmd.Start(); err != nil {
+		stopSpinner()
 		callback(fmt.Sprintf("Failed to start GeekBench 6: %v", err), true, true)
 		return "", err
 	}
+	err := cmd.Wait()
+	lines.Flush()
+	stopSpinner()
 
-	var outputBuffer bytes.Buffer
-	scanner := bufio.NewScanner(stdout)
+	mu.Lock()
+	finished = true
+	output := outputBuffer.String()
+	mu.Unlock()
 
-	// Pre-allocate buffer for better performance
-	outputBuffer.Grow(4096)
-
-	go func() {
-		for scanner.Scan() {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-				line := scanner.Text()
-				outputBuffer.WriteString(line)
-				outputBuffer.WriteByte('\n')
-
-				// Send progress updates for key lines
-				if strings.Contains(line, "Running") ||
-					strings.Contains(line, "Benchmark") ||
-					strings.Contains(line, "Score") {
-					callback(fmt.Sprintf("Progress: %s", line), false, false)
-				}
-			}
-		}
-	}()
-
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
-
-	select {
-	case <-ctx.Done():
-		if cmd.Process != nil {
-			cmd.Process.Kill()
-		}
-		p.stopAnimation()
+	if ctx.Err() != nil {
 		callback("GeekBench 6 execution cancelled", false, true)
 		return "", nil
-	case err := <-done:
-		p.stopAnimation()
-		if err != nil {
-			callback(fmt.Sprintf("GeekBench 6 execution failed: %v", err), true, true)
-			return "", err
-		}
-
-		result := p.parseGeekBench6Output(outputBuffer.String())
-
-		p.mutex.Lock()
-		if result != nil {
-			p.lastResult = result
-		}
-		p.mutex.Unlock()
-
-		completionMessage := "Your request has completed, thank you for using our service.\n"
-		if result != nil {
-			completionMessage += p.formatLatestResult(result)
-		} else {
-			completionMessage += "GeekBench 6 execution completed but failed to parse results"
-		}
-
-		callback(completionMessage, false, true)
-		return "", nil
 	}
+	if err != nil {
+		callback(fmt.Sprintf("GeekBench 6 execution failed: %v", err), true, true)
+		return "", err
+	}
+
+	result := p.parseGeekBench6Output(output)
+
+	p.mutex.Lock()
+	if result != nil {
+		p.lastResult = result
+	}
+	p.mutex.Unlock()
+
+	completionMessage := "Your request has completed, thank you for using our service.\n"
+	if result != nil {
+		completionMessage += p.formatLatestResult(result)
+	} else {
+		completionMessage += "GeekBench 6 execution completed but failed to parse results"
+	}
+
+	callback(completionMessage, false, true)
+	return "", nil
 }
 
 // Pre-compiled regular expressions for better performance
@@ -365,15 +350,17 @@ func (p *GeekBench6Plugin) formatResult(result *GeekBench6Result) string {
 }
 
 // formatLastResult formats the last result with timestamp for display
-func (p *GeekBench6Plugin) formatLastResult() string {
-	if p.lastResult == nil {
+// formatPreviousResult renders an earlier run's result (a snapshot taken under
+// p.mutex, so no lock is needed here).
+func (p *GeekBench6Plugin) formatPreviousResult(result *GeekBench6Result) string {
+	if result == nil {
 		return ""
 	}
 
 	var output strings.Builder
 	output.WriteString(fmt.Sprintf("FYI, the last execution result was completed on %s:\n",
-		p.lastResult.Timestamp.UTC().Format("2006/01/02 at 15:04:05 UTC")))
-	output.WriteString(p.formatResult(p.lastResult))
+		result.Timestamp.UTC().Format("2006/01/02 at 15:04:05 UTC")))
+	output.WriteString(p.formatResult(result))
 
 	return output.String()
 }
