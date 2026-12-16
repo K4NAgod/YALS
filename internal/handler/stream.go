@@ -151,7 +151,7 @@ func (h *Handler) handleExecCommand(w http.ResponseWriter, r *http.Request) {
 	if agent.EffectiveIgnoreTarget(cmdConfig) {
 		target = ""
 	} else if validator.ValidateInput(target) == validator.InvalidInput {
-		sse.fail("Invalid target: must be an IP address or domain name (optionally with :port), at most 256 characters")
+		sse.fail("Invalid target: enter an IP address or domain name (optionally with :port)")
 		return
 	}
 

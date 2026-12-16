@@ -277,14 +277,14 @@ body {
 
 .grid-container {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
   height: 100%;
 }
 
 @media (min-width: 1024px) {
   .grid-container {
-    grid-template-columns: 1fr 2fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
   }
 }
 
@@ -561,6 +561,9 @@ body {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
+  /* Grid items default to min-width:auto; without this a long unwrapped output
+     line would widen the whole page instead of scrolling inside the terminal. */
+  min-width: 0;
 }
 
 .command-test-container {
@@ -726,9 +729,10 @@ body {
   line-height: 1.45;
   padding: 0.8rem;
   min-height: 15rem;
-  white-space: pre-wrap;
-  word-break: break-all;
-  overflow-y: auto;
+  /* Keep tool output (mtr/traceroute tables) on one line per row; scroll
+     horizontally instead of breaking columns mid-row. */
+  white-space: pre;
+  overflow: auto;
   text-indent: 0;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0;

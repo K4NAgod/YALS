@@ -380,7 +380,7 @@ command output (SSE):
 ```nginx
 server {
     listen 443 ssl;
-    http2 on;
+    http2 on;                       # nginx < 1.25.1: use "listen 443 ssl http2;" instead
     server_name lg.example.com;
 
     ssl_certificate     /etc/letsencrypt/live/lg.example.com/fullchain.pem;
