@@ -147,9 +147,13 @@ type AgentRegistration struct {
 
 // Manager manages multiple agents
 type Manager struct {
-	agents             map[string]*Agent
-	agentsByUUID       map[string]*Agent
-	agentsLock         sync.RWMutex
+	agents       map[string]*Agent
+	agentsByUUID map[string]*Agent
+	agentsLock   sync.RWMutex
+	// order is the operator-defined display order (UUID -> rank) set from the
+	// control panel's drag-and-drop; guarded by agentsLock. Agents missing from
+	// it sort after the ranked ones, by name.
+	order              map[string]int
 	outputHandlers     map[string]*commandSink
 	outputHandlersLock sync.RWMutex
 
@@ -419,21 +423,21 @@ func (m *Manager) GetAgents() []map[string]any {
 // GetAgentGroups returns all agents organized by groups.
 func (m *Manager) GetAgentGroups() []map[string]any {
 	names, agents := m.getSortedAgents()
+	// Groups appear in the order of their first agent, so dragging an agent to
+	// the top also moves its group up.
 	groups := make(map[string][]map[string]any)
+	groupNames := make([]string, 0)
 	for i := range names {
 		agentInfo := agents[i]
 		groupName, _ := agentInfo["details"].(map[string]any)["group"].(string)
 		if groupName == "" {
 			groupName = "Default"
 		}
+		if _, seen := groups[groupName]; !seen {
+			groupNames = append(groupNames, groupName)
+		}
 		groups[groupName] = append(groups[groupName], agentInfo)
 	}
-
-	groupNames := make([]string, 0, len(groups))
-	for groupName := range groups {
-		groupNames = append(groupNames, groupName)
-	}
-	sort.Strings(groupNames)
 
 	result := make([]map[string]any, 0, len(groupNames))
 	for _, groupName := range groupNames {
@@ -482,8 +486,15 @@ func (m *Manager) GetAgentStatusList() []AgentStatusLite {
 	m.agentsLock.RLock()
 	defer m.agentsLock.RUnlock()
 
-	list := make([]AgentStatusLite, 0, len(m.agents))
-	for name, agent := range m.agents {
+	names := make([]string, 0, len(m.agents))
+	for name := range m.agents {
+		names = append(names, name)
+	}
+	m.sortNamesLocked(names)
+
+	list := make([]AgentStatusLite, 0, len(names))
+	for _, name := range names {
+		agent := m.agents[name]
 		list = append(list, AgentStatusLite{
 			UUID:   agent.UUID,
 			Name:   name,
@@ -595,16 +606,56 @@ func (m *Manager) getSortedAgents() ([]string, []map[string]any) {
 	for name := range m.agents {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	m.sortNamesLocked(names)
 
 	agents := make([]map[string]any, 0, len(names))
-	for _, name := range names {
+	for i, name := range names {
 		if agent, exists := m.agents[name]; exists {
-			agents = append(agents, m.buildAgentInfo(name, agent))
+			info := m.buildAgentInfo(name, agent)
+			info["sort_index"] = i
+			agents = append(agents, info)
 		}
 	}
 
 	return names, agents
+}
+
+// SetAgentOrder replaces the display order with the given UUIDs (first = top).
+// Every agent list the manager serves (looking-glass nodes, status, probes)
+// follows it.
+func (m *Manager) SetAgentOrder(uuids []string) {
+	order := make(map[string]int, len(uuids))
+	for i, uuid := range uuids {
+		if _, dup := order[uuid]; !dup {
+			order[uuid] = i
+		}
+	}
+	m.agentsLock.Lock()
+	m.order = order
+	m.agentsLock.Unlock()
+}
+
+// rankLocked returns an agent's position in the operator-defined order, or a
+// value after every ranked agent when it has none. Callers hold agentsLock.
+func (m *Manager) rankLocked(agent *Agent) int {
+	if agent != nil {
+		if r, ok := m.order[agent.UUID]; ok {
+			return r
+		}
+	}
+	return len(m.order)
+}
+
+// sortNamesLocked sorts agent names by display order, then by name. Callers
+// hold agentsLock.
+func (m *Manager) sortNamesLocked(names []string) {
+	sort.SliceStable(names, func(i, j int) bool {
+		ri, rj := m.rankLocked(m.agents[names[i]]), m.rankLocked(m.agents[names[j]])
+		if ri != rj {
+			return ri < rj
+		}
+		return names[i] < names[j]
+	})
 }
 
 func (m *Manager) handleCommandOutputProto(msg *proto.CommandMessage) {

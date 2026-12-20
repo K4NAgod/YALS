@@ -113,7 +113,14 @@ export const AgentSelector: React.FC<AgentSelectorProps> = React.memo(({
       .map(([name, agents]) => ({ name, agents }));
   }, [groups]);
 
-  const allAgents = useMemo(() => groupList.flatMap(group => group.agents), [groupList]);
+  // Across groups, follow the operator-defined order from the control panel
+  // (groups alone would list one group's nodes before the next group's).
+  const allAgents = useMemo(() => {
+    const flat = groupList.flatMap(group => group.agents);
+    return flat.every(a => typeof a.sort_index === 'number')
+      ? [...flat].sort((a, b) => (a.sort_index as number) - (b.sort_index as number))
+      : flat;
+  }, [groupList]);
 
   // A group that disappeared (agents regrouped/removed) falls back to "all"
   // instead of leaving the list stuck on an empty filter.

@@ -21,6 +21,8 @@ export interface Agent {
   description?: string;
   details?: AgentDetails;
   commands?: AgentCommand[];
+  // Position in the operator-defined order (control panel drag-and-drop).
+  sort_index?: number;
 }
 
 export interface CommandResponse {

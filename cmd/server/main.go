@@ -258,5 +258,11 @@ func seedStoredAgents(agentManager *agent.Manager, store *serverstore.Store, cfg
 		}, nil)
 	}
 
+	if order, err := store.ListAgentOrder(); err == nil {
+		agentManager.SetAgentOrder(order)
+	} else {
+		logger.Warnf("Failed to load agent order: %v", err)
+	}
+
 	logger.Infof("Preloaded %d stored agent definitions", len(records))
 }

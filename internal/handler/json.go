@@ -598,6 +598,7 @@ func (h *Handler) handleControlAgentsOrder(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
+	h.refreshAgentOrder()
 	w.Header().Set("Content-Type", "application/json")
 	h.setNoCacheHeaders(w)
 	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
@@ -863,6 +864,18 @@ func (h *Handler) syncStoredAgent(record serverstore.AgentRecord) {
 		Details:  record.Details,
 		Commands: runtimeConfig.GetAvailableCommands(),
 	}, nil)
+	h.refreshAgentOrder() // a new agent gets the next sort_order
+}
+
+// refreshAgentOrder loads the operator-defined agent order from the store into
+// the agent manager, which every public agent list follows.
+func (h *Handler) refreshAgentOrder() {
+	order, err := h.store.ListAgentOrder()
+	if err != nil {
+		logger.Warnf("Failed to load agent order: %v", err)
+		return
+	}
+	h.agentManager.SetAgentOrder(order)
 }
 
 func agentRecordToResponse(record serverstore.AgentRecord) AgentConfigResponse {
