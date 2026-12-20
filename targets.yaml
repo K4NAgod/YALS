@@ -91,7 +91,7 @@
         protocol: 'ICMP'
 
     - targets:
-        - 117.186.87.197
+        - 117.186.87.1
       labels:
         name: '上海移动 AS24400-AS9808'
         location: '上海'
@@ -125,7 +125,7 @@
 
   # 北京
     - targets:
-        - 219.141.138.1
+        - 219.141.143.1
       labels:
         name: '北京电信 AS4847-AS4134'
         location: '北京'
