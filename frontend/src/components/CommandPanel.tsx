@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useCallback, useEffect } from 'react';
-import { Play, Square, Copy, Check, Eraser, Loader2 } from 'lucide-react';
+import { Play, Square, Copy, Check, Eraser, LoaderCircle } from 'lucide-react';
 import { CommandType, CommandConfig, IPVersion } from '../types/yals';
 import { AnsiTerminal } from './AnsiTerminal';
 import { copyToClipboard } from '../utils/clipboard';
@@ -63,7 +63,7 @@ function RunStatusPill({ run }: { run: RunInfo }) {
     case 'running':
       return (
         <span className="terminal-pill running">
-          <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+          <LoaderCircle className="w-3 h-3 animate-spin" aria-hidden="true" />
           Running {run.startedAt !== undefined && <ElapsedTime since={run.startedAt} />}
         </span>
       );

@@ -11,8 +11,9 @@ administrators manage nodes and commands from a control panel.
   that agents connect to.
 - **Agent** — connects out to the server over gRPC/TLS, authenticates with a
   UUID + token, receives its allowed command set, and executes commands on demand.
-- **Frontend** — React + Vite + TypeScript, built into static assets the server
-  serves.
+- **Frontend** — React + Vite + TypeScript + Tailwind CSS, built into static
+  assets the server serves. Supported browsers: Chrome/Edge 111+, Firefox 128+,
+  Safari 16.4+ (iOS 16.4+).
 - **Storage** — embedded SQLite (pure‑Go, no CGO) for agents and runtime settings.
 
 ---
@@ -93,7 +94,7 @@ config.yaml        Sample server configuration
 To build from source you need:
 
 - **Go 1.25+** (the module targets `go 1.25.6`)
-- **Node.js 18+ and npm** (to build the frontend — server only)
+- **Node.js 20.19+ or 22.12+ (22 LTS recommended) and npm** (to build the frontend — server only)
 - **git**
 
 The produced binaries are statically linked (`CGO_ENABLED=0`, pure‑Go SQLite),
@@ -142,7 +143,7 @@ This takes you from an empty machine to a working looking glass with one node.
 ```bash
 cd frontend
 npm ci
-npm run build          # outputs static assets to ../web
+npm run build          # type-checks, then outputs static assets to ../web
 cd ..
 ```
 
@@ -320,7 +321,8 @@ The install scripts build from source on the target host (clone → compile →
 deploy → delete the source) and set up a systemd service. They auto-detect the
 package manager (apt/dnf/yum/pacman/apk/zypper) and install any missing
 dependencies — `git`, Go (1.25+, fetched from go.dev if absent/old), and, for the
-server, Node.js (18+). systemd is required.
+server, Node.js (20.19+/22.12+; installs 22 LTS via NodeSource or the official
+nodejs.org build if absent/old). systemd is required.
 
 **Server** — pull and run the installer in one line:
 

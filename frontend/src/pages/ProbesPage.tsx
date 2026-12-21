@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, ChevronDown } from 'lucide-react';
+import { CircleExclamationPoint, ArrowDown, ArrowUp, ArrowUpDown, ChevronDown } from 'lucide-react';
 import { CustomConfig } from '../hooks/useCustomConfig';
 import { useYalsClient } from '../hooks/useYalsClient';
 import { usePolling } from '../hooks/usePolling';
@@ -277,7 +277,7 @@ export function ProbesPage({ config }: ProbesPageProps) {
 
           {error && (
             <div className="banner banner-error" role="alert">
-              <AlertCircle className="w-4 h-4" aria-hidden="true" />
+              <CircleExclamationPoint className="w-4 h-4" aria-hidden="true" />
               <span>{error}</span>
             </div>
           )}

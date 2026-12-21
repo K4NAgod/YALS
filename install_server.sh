@@ -17,15 +17,18 @@ WEB_DIR="$SERVER_DIR/web"
 TLS_CERT=""
 TLS_KEY=""
 
-# 官方 tarball 的 Go 装在 /usr/local/go/bin、snap 装在 /snap/bin，这些目录通常不在
-# sudo 的 secure_path 里，会导致"已装 Go 却检测为未安装"。显式补进 PATH。
-export PATH="/usr/local/go/bin:/snap/bin:$PATH"
+# 官方 tarball 的 Go 装在 /usr/local/go/bin、Node.js 装在 /usr/local/node/bin、snap 装在 /snap/bin，这些目录通常不在
+# sudo 的 secure_path 里，会导致"已装却检测为未安装"。显式补进 PATH。
+export PATH="/usr/local/go/bin:/usr/local/node/bin:/snap/bin:$PATH"
 
 # ---- 依赖自检与自动安装 ----
 GO_MIN_MAJOR=1
 GO_MIN_MINOR=25
 GO_FALLBACK_VERSION="go1.25.4" # 当无法获取最新版本号时使用
-NODE_MIN_MAJOR=18
+# 前端工具链 (Vite 8 / ESLint 10) 要求 Node.js ^20.19.0 || >=22.12.0；
+# 需要安装时默认装 Node.js 22 LTS。
+NODE_REQUIRED_DESC="20.19+ 或 22.12+"
+NODE_INSTALL_MAJOR=22
 
 PKG_MGR=""
 APT_UPDATED=0
@@ -100,26 +103,81 @@ ensure_go() {
 
 node_version_ok() {
   command -v node >/dev/null 2>&1 || return 1
-  local v
-  v="$(node -v 2>/dev/null | sed 's/^v//' | cut -d. -f1)"
-  [ -n "$v" ] || return 1
-  [ "$v" -ge "$NODE_MIN_MAJOR" ]
+  local v major minor
+  v="$(node -v 2>/dev/null | sed 's/^v//')"
+  major="$(echo "$v" | cut -d. -f1 | tr -cd '0-9')"
+  minor="$(echo "$v" | cut -d. -f2 | tr -cd '0-9')"
+  [ -n "$major" ] && [ -n "$minor" ] || return 1
+  # ^20.19.0 || >=22.12.0（21.x 为已停止维护的奇数版本，不满足要求）
+  [ "$major" -eq 20 ] && [ "$minor" -ge 19 ] && return 0
+  [ "$major" -eq 22 ] && [ "$minor" -ge 12 ] && return 0
+  [ "$major" -ge 23 ]
+}
+
+node_ready() {
+  command -v npm >/dev/null 2>&1 && node_version_ok
+}
+
+# install_node_tarball installs the official Node.js LTS build from nodejs.org
+# into /usr/local/node, for distros whose packaged Node.js is too old.
+install_node_tarball() {
+  local arch narch file tmp base="https://nodejs.org/dist/latest-v${NODE_INSTALL_MAJOR}.x"
+  if [ -f /etc/alpine-release ]; then
+    echo "[WARN] Alpine (musl) 无官方 Node.js 二进制，请通过 apk 安装满足要求的 nodejs/npm"
+    return 1
+  fi
+  arch="$(uname -m)"
+  case "$arch" in
+    x86_64|amd64) narch="x64" ;;
+    aarch64|arm64) narch="arm64" ;;
+    armv7l) narch="armv7l" ;;
+    ppc64le) narch="ppc64le" ;;
+    s390x) narch="s390x" ;;
+    *) echo "[WARN] 不支持的架构: $arch"; return 1 ;;
+  esac
+  file="$(curl -fsSL "$base/SHASUMS256.txt" 2>/dev/null | awk '{print $2}' | grep -E "^node-v[0-9.]+-linux-${narch}\.tar\.gz$" | head -n1)"
+  [ -n "$file" ] || { echo "[WARN] 无法获取 Node.js ${NODE_INSTALL_MAJOR}.x 版本列表"; return 1; }
+  echo "[INFO] 下载 $base/$file"
+  tmp="$(mktemp -d)"
+  if ! curl -fsSL "$base/$file" -o "$tmp/node.tar.gz"; then rm -rf "$tmp"; return 1; fi
+  # 校验 SHA256，防止下载损坏或被篡改
+  if command -v sha256sum >/dev/null 2>&1; then
+    ( cd "$tmp" && curl -fsSL "$base/SHASUMS256.txt" | grep " ${file}\$" | sed "s| ${file}\$| node.tar.gz|" | sha256sum -c - >/dev/null ) \
+      || { echo "[ERROR] Node.js 安装包校验失败"; rm -rf "$tmp"; return 1; }
+  fi
+  rm -rf /usr/local/node
+  mkdir -p /usr/local/node
+  tar -C /usr/local/node --strip-components=1 -xzf "$tmp/node.tar.gz"
+  rm -rf "$tmp"
+  export PATH="/usr/local/node/bin:$PATH"
+  if [ -d /etc/profile.d ]; then
+    echo 'export PATH=/usr/local/node/bin:$PATH' > /etc/profile.d/node.sh
+  fi
 }
 
 ensure_node() {
-  if command -v npm >/dev/null 2>&1 && node_version_ok; then return 0; fi
-  echo "[INFO] 未检测到满足要求的 Node.js (需 ${NODE_MIN_MAJOR}+)，开始安装..."
-  if [ "$PKG_MGR" = "apt-get" ]; then
-    curl -fsSL https://deb.nodesource.com/setup_20.x | bash - || true
-    APT_UPDATED=0
-    pkg_install nodejs || true
-  else
-    pkg_install nodejs npm || true
+  if node_ready; then return 0; fi
+  echo "[INFO] 未检测到满足要求的 Node.js (需 ${NODE_REQUIRED_DESC})，开始安装 Node.js ${NODE_INSTALL_MAJOR} LTS..."
+  case "$PKG_MGR" in
+    apt-get)
+      curl -fsSL "https://deb.nodesource.com/setup_${NODE_INSTALL_MAJOR}.x" | bash - || true
+      APT_UPDATED=0
+      pkg_install nodejs || true ;;
+    dnf|yum)
+      curl -fsSL "https://rpm.nodesource.com/setup_${NODE_INSTALL_MAJOR}.x" | bash - || true
+      pkg_install nodejs || true ;;
+    *)
+      pkg_install nodejs npm || true ;;
+  esac
+  if ! node_ready; then
+    echo "[INFO] 系统包提供的 Node.js 不满足要求，改用 nodejs.org 官方二进制..."
+    install_node_tarball || true
   fi
-  if command -v npm >/dev/null 2>&1 && node_version_ok; then
+  if node_ready; then
     echo "[INFO] 已安装 Node $(node -v) / npm $(npm -v)"
   else
-    echo "[WARN] 自动安装的 Node.js 版本可能过旧（需 ${NODE_MIN_MAJOR}+），前端构建可能失败，请手动升级 Node.js"
+    echo "[ERROR] 无法安装满足要求的 Node.js (需 ${NODE_REQUIRED_DESC})，请手动安装后重试"
+    exit 1
   fi
 }
 
@@ -145,7 +203,7 @@ build_and_install() {
   git clone --depth 1 --branch "$REPO_REF" "$REPO_URL" "$BUILD_DIR"
 
   echo "[INFO] 构建前端 (vite)..."
-  ( cd "$BUILD_DIR/frontend" && npm ci && npm run build )
+  ( cd "$BUILD_DIR/frontend" && npm ci --no-audit --no-fund && npm run build )
 
   echo "[INFO] 编译 yals_server..."
   ( cd "$BUILD_DIR" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o yals_server ./cmd/server )

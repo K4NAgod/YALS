@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertCircle } from 'lucide-react';
+import { CircleExclamationPoint } from 'lucide-react';
 import { AgentSelector } from '../components/AgentSelector';
 import { CommandPanel, RunInfo } from '../components/CommandPanel';
 import { PageHeader } from '../components/PageHeader';
@@ -104,7 +104,7 @@ export function LookingGlass({ config }: LookingGlassProps) {
         <div className="container">
           {connectionError && !isConnected && (
             <div className="banner banner-error" role="alert">
-              <AlertCircle className="w-4 h-4" aria-hidden="true" />
+              <CircleExclamationPoint className="w-4 h-4" aria-hidden="true" />
               <span>{connectionError}</span>
             </div>
           )}

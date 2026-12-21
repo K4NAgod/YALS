@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from 'react';
-import { AlertCircle, ArrowDown, ArrowUp } from 'lucide-react';
+import { CircleExclamationPoint, ArrowDown, ArrowUp } from 'lucide-react';
 import { CustomConfig } from '../hooks/useCustomConfig';
 import { useYalsClient } from '../hooks/useYalsClient';
 import { usePolling } from '../hooks/usePolling';
@@ -160,7 +160,7 @@ export function StatusPage({ config }: StatusPageProps) {
           </div>
           {showError && (
             <div className="banner banner-error" role="alert">
-              <AlertCircle className="w-4 h-4" aria-hidden="true" />
+              <CircleExclamationPoint className="w-4 h-4" aria-hidden="true" />
               <span>{error}</span>
             </div>
           )}

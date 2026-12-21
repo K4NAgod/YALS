@@ -649,11 +649,13 @@ export const useYalsClient = (options: UseYalsClientOptions = {}) => {
   }, [controlFetch, listManagedAgents]);
 
   useEffect(() => {
-    if (isControlPage) {
-      // Only validate a stored control session here. Loading the control-plane
-      // data is the ControlPanel's job once isControlAuthenticated flips true.
-      void validateControlSession();
-    }
+    // Only validate a stored control session here. Loading the control-plane
+    // data is the ControlPanel's job once isControlAuthenticated flips true.
+    // The state updates happen once /api/control/session answers (or, with no
+    // stored token, confirm the initial signed-out state), so this does not
+    // cause a cascading render.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (isControlPage) void validateControlSession();
     // Validate once on mount; later 401s are handled by controlFetch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

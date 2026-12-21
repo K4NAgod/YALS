@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Plus, Save, Trash2, Server, Settings, ChevronUp, ChevronDown, LogOut, Pencil, X, Activity, Home, Download, Copy, Check, GripVertical, Sun, Moon, Lock, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { Plus, Save, Trash2, Server, Settings, ChevronUp, ChevronDown, LogOut, Pencil, X, Activity, House, Download, Copy, Check, GripVertical, Sun, Moon, Lock, CircleExclamationPoint, CircleCheck } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark';
 import { ThemeToggle } from '../components/ThemeToggle';
 import { useTheme } from '../hooks/useTheme';
@@ -57,7 +57,7 @@ const fromRows = (rows: TargetRow[]): ProbeTarget[] =>
   }));
 
 function Notice({ kind, children, onDismiss }: { kind: 'error' | 'success'; children: React.ReactNode; onDismiss?: () => void }) {
-  const Icon = kind === 'error' ? AlertCircle : CheckCircle2;
+  const Icon = kind === 'error' ? CircleExclamationPoint : CircleCheck;
   return (
     <div className={`banner banner-compact banner-${kind}`} role={kind === 'error' ? 'alert' : 'status'}>
       <Icon className="w-4 h-4" aria-hidden="true" />
@@ -158,22 +158,33 @@ export function ControlPanel() {
   const [savingTargets, setSavingTargets] = useState(false);
   const [savingRuntime, setSavingRuntime] = useState(false);
   // Local mirror of managedAgents for optimistic drag-reordering of the table.
-  const [localAgents, setLocalAgents] = useState<AgentConfigRecord[]>([]);
+  const [localAgents, setLocalAgents] = useState<AgentConfigRecord[]>(managedAgents);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
 
-  useEffect(() => {
+  // Re-sync local copies when their sources change. Done during render (React's
+  // "adjust state when a prop changes" pattern) instead of in an effect, so the
+  // stale value is never painted.
+  const [syncedAgents, setSyncedAgents] = useState(managedAgents);
+  if (syncedAgents !== managedAgents) {
+    setSyncedAgents(managedAgents);
     setLocalAgents(managedAgents);
-  }, [managedAgents]);
-
+  }
+  const [syncedRuntime, setSyncedRuntime] = useState(runtimeSettings);
+  if (syncedRuntime !== runtimeSettings) {
+    setSyncedRuntime(runtimeSettings);
+    setEditingRuntime(runtimeSettings);
+  }
   // Leaving the authenticated state (logout or expired session) closes the
   // editor, so signing in again never resurrects a stale drawer.
-  useEffect(() => {
+  const [wasAuthenticated, setWasAuthenticated] = useState(isControlAuthenticated);
+  if (wasAuthenticated !== isControlAuthenticated) {
+    setWasAuthenticated(isControlAuthenticated);
     if (!isControlAuthenticated) {
       setDrawerOpen(false);
       setControlMessage(null);
     }
-  }, [isControlAuthenticated]);
+  }
 
   // reportError surfaces a failed control-plane call. An expired session has
   // already returned the UI to the login screen; explain why there.
@@ -204,8 +215,8 @@ export function ControlPanel() {
   }, 15000, isControlAuthenticated && controlView === 'agents', false);
 
   // Single place that loads control-plane data once the session is
-  // authenticated. editingRuntime is kept in sync from runtimeSettings by the
-  // effect below, so it is intentionally not set here.
+  // authenticated. editingRuntime is kept in sync from runtimeSettings above,
+  // so it is intentionally not set here.
   useEffect(() => {
     if (!isControlAuthenticated) return;
     listManagedAgents().catch((error) => reportError(error, 'Failed to load agent records'));
@@ -222,10 +233,6 @@ export function ControlPanel() {
     // Load once per sign-in; the fetchers are stable for a given session.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isControlAuthenticated]);
-
-  useEffect(() => {
-    setEditingRuntime(runtimeSettings);
-  }, [runtimeSettings]);
 
   const copyTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(copyTimer.current), []);
@@ -555,7 +562,7 @@ export function ControlPanel() {
           </div>
           {sessionNotice && (
             <div className="banner banner-info banner-compact" role="status">
-              <AlertCircle className="w-4 h-4" aria-hidden="true" />
+              <CircleExclamationPoint className="w-4 h-4" aria-hidden="true" />
               <span>{sessionNotice}</span>
             </div>
           )}
@@ -616,7 +623,7 @@ export function ControlPanel() {
             {themeResolved === 'dark' ? <><Sun className="w-4 h-4" aria-hidden="true" /> Light mode</> : <><Moon className="w-4 h-4" aria-hidden="true" /> Dark mode</>}
           </button>
           <a href="/" className="control-nav-item">
-            <Home className="w-4 h-4" aria-hidden="true" /> Looking Glass
+            <House className="w-4 h-4" aria-hidden="true" /> Looking Glass
           </a>
           <button type="button" className="control-nav-item" onClick={logoutControl}>
             <LogOut className="w-4 h-4" aria-hidden="true" /> Sign out
@@ -751,7 +758,7 @@ export function ControlPanel() {
                     />
                   </Field>
                 </div>
-                <p className="field-hint flex-1 min-w-[12rem] pb-2">
+                <p className="field-hint flex-1 min-w-48 pb-2">
                   How often each agent probes every target (ICMP ping or TCP connect). Changes are pushed to all agents when you save.
                 </p>
               </div>
