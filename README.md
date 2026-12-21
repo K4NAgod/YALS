@@ -94,7 +94,7 @@ config.yaml        Sample server configuration
 To build from source you need:
 
 - **Go 1.25+** (the module targets `go 1.25.6`)
-- **Node.js 20.19+ or 22.12+ (22 LTS recommended) and npm** (to build the frontend — server only)
+- **Node.js 22.18+ (22 or 24 LTS) and npm** (to build the frontend — server only)
 - **git**
 
 The produced binaries are statically linked (`CGO_ENABLED=0`, pure‑Go SQLite),
@@ -321,7 +321,7 @@ The install scripts build from source on the target host (clone → compile →
 deploy → delete the source) and set up a systemd service. They auto-detect the
 package manager (apt/dnf/yum/pacman/apk/zypper) and install any missing
 dependencies — `git`, Go (1.25+, fetched from go.dev if absent/old), and, for the
-server, Node.js (20.19+/22.12+; installs 22 LTS via NodeSource or the official
+server, Node.js (22.18+; installs 22 LTS via NodeSource or the official
 nodejs.org build if absent/old). systemd is required.
 
 **Server** — pull and run the installer in one line:

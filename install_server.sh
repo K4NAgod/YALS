@@ -25,9 +25,9 @@ export PATH="/usr/local/go/bin:/usr/local/node/bin:/snap/bin:$PATH"
 GO_MIN_MAJOR=1
 GO_MIN_MINOR=25
 GO_FALLBACK_VERSION="go1.25.4" # 当无法获取最新版本号时使用
-# 前端工具链 (Vite 8 / ESLint 10) 要求 Node.js ^20.19.0 || >=22.12.0；
-# 需要安装时默认装 Node.js 22 LTS。
-NODE_REQUIRED_DESC="20.19+ 或 22.12+"
+# 前端工具链 (Vite 8 / ESLint 10 及其依赖) 要求 Node.js >=22.18.0；
+# Node.js 20 已于 2026-04 停止维护。需要安装时默认装 Node.js 22 LTS。
+NODE_REQUIRED_DESC="22.18+"
 NODE_INSTALL_MAJOR=22
 
 PKG_MGR=""
@@ -108,9 +108,8 @@ node_version_ok() {
   major="$(echo "$v" | cut -d. -f1 | tr -cd '0-9')"
   minor="$(echo "$v" | cut -d. -f2 | tr -cd '0-9')"
   [ -n "$major" ] && [ -n "$minor" ] || return 1
-  # ^20.19.0 || >=22.12.0（21.x 为已停止维护的奇数版本，不满足要求）
-  [ "$major" -eq 20 ] && [ "$minor" -ge 19 ] && return 0
-  [ "$major" -eq 22 ] && [ "$minor" -ge 12 ] && return 0
+  # >=22.18.0
+  [ "$major" -eq 22 ] && [ "$minor" -ge 18 ] && return 0
   [ "$major" -ge 23 ]
 }
 
