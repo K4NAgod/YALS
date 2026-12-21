@@ -24,8 +24,10 @@ export function formatBps(bytesPerSec: number): string {
   return `${bits.toFixed(bits >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
+// formatPct renders a percentage with one decimal place, e.g. 4.3%.
 export function formatPct(n: number): string {
-  return `${Math.round(n || 0)}%`;
+  const v = Number.isFinite(n) ? n : 0;
+  return `${v.toFixed(1)}%`;
 }
 
 export function formatUptime(sec: number): string {

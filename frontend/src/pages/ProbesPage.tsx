@@ -8,6 +8,7 @@ import { PageHeader } from '../components/PageHeader';
 import { PageFooter } from '../components/PageFooter';
 import { LatencyChart } from '../components/LatencyChart';
 import { getErrorMessage } from '../utils/error';
+import { formatPct } from '../utils/format';
 
 interface ProbesPageProps {
   config: CustomConfig;
@@ -320,7 +321,7 @@ export function ProbesPage({ config }: ProbesPageProps) {
                         <td className="num">{ms(r.has_avg, r.avg_ms)}</td>
                         <td className="num">{ms(r.has_worst, r.worst_ms)}</td>
                         <td className="num">{ms(r.has_jitter, r.jitter_ms)}</td>
-                        <td className="num">{r.has_data ? <span className={lossClass(r.loss_pct)}>{r.loss_pct.toFixed(0)}%</span> : '—'}</td>
+                        <td className="num">{r.has_data ? <span className={lossClass(r.loss_pct)}>{formatPct(r.loss_pct)}</span> : '—'}</td>
                         <td>
                           <button
                             type="button"
