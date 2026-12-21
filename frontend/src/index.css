@@ -159,11 +159,21 @@ code, kbd, pre, samp, .mono {
 .u-surface { background-color: var(--surface); }
 .u-bg-subtle { background-color: var(--surface-2); }
 .u-border { border-color: var(--border); }
+/* Screen-reader-only text. It is pinned to the top-left of its containing
+   block: left at its static position, an absolutely positioned element inside
+   a horizontally scrolling table escapes the scroll clipping and widens the
+   whole page (which lets mobile browsers zoom the page out). */
 .visually-hidden {
   position: absolute !important;
+  top: 0;
+  left: 0;
   width: 1px; height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
   overflow: hidden;
   clip: rect(0 0 0 0);
+  clip-path: inset(50%);
   white-space: nowrap;
 }
 
@@ -171,6 +181,10 @@ code, kbd, pre, samp, .mono {
 .app-container {
   min-height: 100vh;
   display: flex;
+  /* Nothing may make the page wider than the screen; wide content (tables,
+     terminal) scrolls inside its own box. clip, unlike hidden, does not create
+     a scroll container, so the sticky header keeps working. */
+  overflow-x: clip;
   flex-direction: column;
   color: var(--text);
   background: var(--bg-glow), var(--bg);
@@ -969,6 +983,9 @@ code, kbd, pre, samp, .mono {
 .toolbar-group { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
 
 .table-wrap {
+  /* Containing block for anything absolutely positioned inside the table, so
+     it is clipped by the horizontal scroll instead of widening the page. */
+  position: relative;
   background-color: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
@@ -1091,6 +1108,7 @@ code, kbd, pre, samp, .mono {
 .control-layout {
   display: flex;
   min-height: 100vh;
+  overflow-x: clip;
   background: var(--bg);
   color: var(--text);
 }
@@ -1343,6 +1361,7 @@ code, kbd, pre, samp, .mono {
 /* Login */
 .login-shell {
   min-height: 100vh;
+  overflow-x: clip;
   display: flex;
   align-items: center;
   justify-content: center;
