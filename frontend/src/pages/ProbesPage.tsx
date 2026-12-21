@@ -283,7 +283,7 @@ export function ProbesPage({ config }: ProbesPageProps) {
           )}
 
           <div className="table-wrap" ref={wrapRef} aria-busy={isLoadingRows || isStale}>
-            <table className={`table${isStale ? ' opacity-60' : ''}`}>
+            <table className={`table table-sticky-first${isStale ? ' opacity-60' : ''}`}>
               <thead>
                 <tr>
                   <th>Target</th>
