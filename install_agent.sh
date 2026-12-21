@@ -20,9 +20,15 @@ AGENT_EXTRA_ARGS=""
 export PATH="/usr/local/go/bin:/snap/bin:$PATH"
 
 # ---- 依赖自检与自动安装 ----
-GO_MIN_MAJOR=1
-GO_MIN_MINOR=25
-GO_FALLBACK_VERSION="go1.25.4" # 当无法获取最新版本号时使用
+# 所需的 Go / Node.js 版本以拉取到的源码为准（见 read_requirements）：Go 读
+# go.mod 的 go/toolchain 指令。下面的值只在读取失败时兜底。
+GO_REQUIRED_DEFAULT="1.25.6"
+GO_REQUIRED="$GO_REQUIRED_DEFAULT"
+# Go 官方下载源，依次尝试（golang.google.cn 为官方中国大陆镜像）
+GO_DL_BASES="${YALS_GO_DL_BASES:-https://go.dev/dl https://golang.google.cn/dl}"
+# 默认只用本机已检查过的 Go 编译，不让 go 命令按 go.mod 静默下载其它工具链；
+# 仅在官方下载源都不可用时，ensure_go 才会显式改用 GOPROXY 上的指定工具链。
+export GOTOOLCHAIN=local
 
 PKG_MGR=""
 APT_UPDATED=0
@@ -58,63 +64,142 @@ ensure_cmd() {
   command -v "$cmd" >/dev/null 2>&1
 }
 
-go_version_ok() {
-  command -v go >/dev/null 2>&1 || return 1
-  local v major minor
-  v="$(go version 2>/dev/null | awk '{print $3}' | sed 's/^go//')"
-  major="$(echo "$v" | cut -d. -f1 | tr -cd '0-9')"
-  minor="$(echo "$v" | cut -d. -f2 | tr -cd '0-9')"
-  [ -n "$major" ] && [ -n "$minor" ] || return 1
-  [ "$major" -gt "$GO_MIN_MAJOR" ] && return 0
-  [ "$major" -eq "$GO_MIN_MAJOR" ] && [ "$minor" -ge "$GO_MIN_MINOR" ]
+# version_ge A B：点分数字版本 A >= B 时返回 0（忽略 v/go 前缀与 rc 等后缀）
+version_ge() {
+  local -a a b
+  local i x y
+  IFS=. read -r -a a <<< "${1#v}"
+  IFS=. read -r -a b <<< "${2#v}"
+  for i in 0 1 2; do
+    x="${a[i]:-0}"; y="${b[i]:-0}"
+    x="${x%%[!0-9]*}"; y="${y%%[!0-9]*}"
+    x="${x:-0}"; y="${y:-0}"
+    [ "$((10#$x))" -gt "$((10#$y))" ] && return 0
+    [ "$((10#$x))" -lt "$((10#$y))" ] && return 1
+  done
+  return 0
 }
 
+# read_requirements <源码目录>：从源码读取所需的 Go 版本
+read_requirements() {
+  local src="$1" v t
+  GO_REQUIRED="$GO_REQUIRED_DEFAULT"
+  v="$(awk '$1 == "go" { print $2; exit }' "$src/go.mod" 2>/dev/null || true)"
+  t="$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2; exit }' "$src/go.mod" 2>/dev/null || true)"
+  if [ -n "$v" ]; then GO_REQUIRED="$v"; else echo "[WARN] 无法从 go.mod 读取 Go 版本要求，使用默认 $GO_REQUIRED_DEFAULT"; fi
+  if [ -n "$t" ] && version_ge "$t" "$GO_REQUIRED"; then GO_REQUIRED="$t"; fi
+}
+
+go_current() {
+  command -v go >/dev/null 2>&1 || return 1
+  go env GOVERSION 2>/dev/null | sed 's/^go//'
+}
+
+# use_go_toolchain：让本机 Go (1.21+) 通过 GOPROXY 下载并使用 go$GO_REQUIRED 工具链
+use_go_toolchain() {
+  local want="$GO_REQUIRED" v
+  case "$want" in *.*.*) ;; *) want="${want}.0" ;; esac
+  echo "[INFO] 尝试通过 GOPROXY ($(go env GOPROXY 2>/dev/null)) 获取 Go 工具链 go$want ..."
+  v="$(GOTOOLCHAIN="go$want" go env GOVERSION 2>/dev/null | sed 's/^go//')"
+  if [ -n "$v" ] && version_ge "$v" "$GO_REQUIRED"; then
+    export GOTOOLCHAIN="go$want"
+    echo "[INFO] 使用 Go 工具链 $v (GOTOOLCHAIN=$GOTOOLCHAIN)"
+    return 0
+  fi
+  echo "[WARN] 无法通过 GOPROXY 获取 Go 工具链 go$want"
+  return 1
+}
+
+# ensure_go：本机 Go 低于源码要求（或未安装）时，安装官方最新稳定版并校验 SHA256
 ensure_go() {
-  if go_version_ok; then return 0; fi
-  echo "[INFO] 未检测到满足要求的 Go (需 ${GO_MIN_MAJOR}.${GO_MIN_MINOR}+)，安装官方版本..."
-  local arch goarch ver tmp
+  local cur
+  cur="$(go_current || true)"
+  if [ -n "$cur" ] && version_ge "$cur" "$GO_REQUIRED"; then
+    echo "[OK] Go $cur (需 >= $GO_REQUIRED)"
+    return 0
+  fi
+  echo "[INFO] Go ${cur:-未安装} 不满足要求 (需 >= $GO_REQUIRED)，安装官方最新稳定版..."
+  local arch goarch base json ver file sum tmp ok=""
   arch="$(uname -m)"
   case "$arch" in
     x86_64|amd64) goarch="amd64" ;;
     aarch64|arm64) goarch="arm64" ;;
     armv6l|armv7l) goarch="armv6l" ;;
-    *) echo "[ERROR] 不支持的架构: $arch，请手动安装 Go ${GO_MIN_MAJOR}.${GO_MIN_MINOR}+"; exit 1 ;;
+    i386|i686) goarch="386" ;;
+    ppc64le) goarch="ppc64le" ;;
+    s390x) goarch="s390x" ;;
+    riscv64) goarch="riscv64" ;;
+    *) echo "[ERROR] 不支持的架构: $arch，请手动安装 Go $GO_REQUIRED+"; exit 1 ;;
   esac
-  ver="$(curl -fsSL 'https://go.dev/VERSION?m=text' 2>/dev/null | head -n1)"
-  [ -n "$ver" ] || ver="$GO_FALLBACK_VERSION"
-  echo "[INFO] 下载 https://go.dev/dl/${ver}.linux-${goarch}.tar.gz"
   tmp="$(mktemp -d)"
-  curl -fsSL "https://go.dev/dl/${ver}.linux-${goarch}.tar.gz" -o "$tmp/go.tar.gz"
+  for base in $GO_DL_BASES; do
+    json="$(curl -fsSL --max-time 30 "$base/?mode=json" 2>/dev/null | tr -d ' \t\r\n' || true)"
+    ver="$(echo "$json" | grep -o '"version":"go[0-9][0-9.]*"' | head -n1 | cut -d'"' -f4)"
+    [ -n "$ver" ] || { echo "[WARN] 无法从 $base 获取 Go 版本列表"; continue; }
+    if ! version_ge "${ver#go}" "$GO_REQUIRED"; then
+      echo "[WARN] $base 的最新稳定版 $ver 低于要求 $GO_REQUIRED，改为安装 go$GO_REQUIRED"
+      ver="go$GO_REQUIRED"
+    fi
+    file="${ver}.linux-${goarch}.tar.gz"
+    sum="$(echo "$json" | grep -o "\"filename\":\"${file}\"[^}]*" | grep -o '"sha256":"[0-9a-f]*"' | head -n1 | cut -d'"' -f4)"
+    echo "[INFO] 下载 $base/$file"
+    curl -fsSL "$base/$file" -o "$tmp/go.tar.gz" || { echo "[WARN] 下载失败: $base/$file"; continue; }
+    if [ -n "$sum" ] && command -v sha256sum >/dev/null 2>&1; then
+      echo "$sum  $tmp/go.tar.gz" | sha256sum -c - >/dev/null 2>&1 || { echo "[WARN] SHA256 校验失败: $file"; continue; }
+    else
+      echo "[WARN] 未能取得 $file 的 SHA256，跳过校验"
+    fi
+    ok=1
+    break
+  done
+  if [ -z "$ok" ]; then
+    rm -rf "$tmp"
+    # 兜底：Go 1.21+ 可通过 GOPROXY（如 goproxy.cn）获取指定版本的工具链
+    if [ -n "$cur" ] && version_ge "$cur" "1.21" && use_go_toolchain; then
+      return 0
+    fi
+    echo "[ERROR] 无法下载 Go，请手动安装 Go $GO_REQUIRED+ 后重试"
+    exit 1
+  fi
   rm -rf /usr/local/go
   tar -C /usr/local -xzf "$tmp/go.tar.gz"
   rm -rf "$tmp"
   export PATH="/usr/local/go/bin:$PATH"
+  hash -r
   if [ -d /etc/profile.d ] && [ ! -f /etc/profile.d/go.sh ]; then
     echo 'export PATH=/usr/local/go/bin:$PATH' > /etc/profile.d/go.sh
   fi
-  go_version_ok || { echo "[ERROR] Go 安装后仍不满足版本要求"; exit 1; }
-  echo "[INFO] 已安装 $(go version)"
+  cur="$(go_current || true)"
+  if [ -z "$cur" ] || ! version_ge "$cur" "$GO_REQUIRED"; then
+    echo "[ERROR] Go 安装后仍不满足版本要求 (当前 ${cur:-无}，需 >= $GO_REQUIRED)"
+    exit 1
+  fi
+  echo "[INFO] 已安装 Go $cur"
 }
 
-ensure_deps() {
+ensure_base_tools() {
   command -v systemctl >/dev/null 2>&1 || { echo "[ERROR] 当前系统不支持 systemd，无法自动安装"; exit 1; }
   detect_pkg_mgr || echo "[WARN] 未找到受支持的包管理器，将尝试直接使用已有命令"
   ensure_cmd curl curl ca-certificates || { echo "[ERROR] 需要 curl，请手动安装"; exit 1; }
   ensure_cmd tar tar || true
   ensure_cmd git git || { echo "[ERROR] 需要 git，请手动安装"; exit 1; }
-  ensure_go
 }
 
-# build_and_install clones the repo into a temporary directory, builds the
+# build_and_install clones the repo into a temporary directory, checks/upgrades
+# the toolchains against what that source requires, builds the
 # agent, installs the binary, and finally removes the source tree.
 build_and_install() {
-  ensure_deps
+  ensure_base_tools
   echo "[INFO] 拉取最新代码并本地编译: $REPO_URL ($REPO_REF)"
   BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/yals-build.XXXXXX")"
   # 无论成功或失败，结束时都删除编译源码目录
   trap 'rm -rf "$BUILD_DIR"' EXIT
 
   git clone --depth 1 --branch "$REPO_REF" "$REPO_URL" "$BUILD_DIR"
+
+  echo "[INFO] 检查编译依赖（版本要求取自源码）..."
+  read_requirements "$BUILD_DIR"
+  ensure_go
 
   echo "[INFO] 编译 yals_agent..."
   ( cd "$BUILD_DIR" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o yals_agent ./cmd/agent )

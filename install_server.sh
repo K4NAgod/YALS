@@ -22,13 +22,18 @@ TLS_KEY=""
 export PATH="/usr/local/go/bin:/usr/local/node/bin:/snap/bin:$PATH"
 
 # ---- 依赖自检与自动安装 ----
-GO_MIN_MAJOR=1
-GO_MIN_MINOR=25
-GO_FALLBACK_VERSION="go1.25.4" # 当无法获取最新版本号时使用
-# 前端工具链 (Vite 8 / ESLint 10 及其依赖) 要求 Node.js >=22.18.0；
-# Node.js 20 已于 2026-04 停止维护。需要安装时默认装 Node.js 22 LTS。
-NODE_REQUIRED_DESC="22.18+"
-NODE_INSTALL_MAJOR=22
+# 所需的 Go / Node.js 版本以拉取到的源码为准（见 read_requirements）：Go 读
+# go.mod 的 go/toolchain 指令，Node.js 读 frontend/package.json 的 engines.node。下面的值只在读取失败时兜底。
+GO_REQUIRED_DEFAULT="1.25.6"
+GO_REQUIRED="$GO_REQUIRED_DEFAULT"
+# Go 官方下载源，依次尝试（golang.google.cn 为官方中国大陆镜像）
+GO_DL_BASES="${YALS_GO_DL_BASES:-https://go.dev/dl https://golang.google.cn/dl}"
+# 默认只用本机已检查过的 Go 编译，不让 go 命令按 go.mod 静默下载其它工具链；
+# 仅在官方下载源都不可用时，ensure_go 才会显式改用 GOPROXY 上的指定工具链。
+export GOTOOLCHAIN=local
+NODE_REQUIRED_DEFAULT="22.18.0"
+NODE_REQUIRED="$NODE_REQUIRED_DEFAULT"
+NODE_LTS_MAJOR=22 # 需要安装时的最低 LTS 大版本
 
 PKG_MGR=""
 APT_UPDATED=0
@@ -63,64 +68,144 @@ ensure_cmd() {
   command -v "$cmd" >/dev/null 2>&1
 }
 
-go_version_ok() {
-  command -v go >/dev/null 2>&1 || return 1
-  local v major minor
-  v="$(go version 2>/dev/null | awk '{print $3}' | sed 's/^go//')"
-  major="$(echo "$v" | cut -d. -f1 | tr -cd '0-9')"
-  minor="$(echo "$v" | cut -d. -f2 | tr -cd '0-9')"
-  [ -n "$major" ] && [ -n "$minor" ] || return 1
-  [ "$major" -gt "$GO_MIN_MAJOR" ] && return 0
-  [ "$major" -eq "$GO_MIN_MAJOR" ] && [ "$minor" -ge "$GO_MIN_MINOR" ]
+# version_ge A B：点分数字版本 A >= B 时返回 0（忽略 v/go 前缀与 rc 等后缀）
+version_ge() {
+  local -a a b
+  local i x y
+  IFS=. read -r -a a <<< "${1#v}"
+  IFS=. read -r -a b <<< "${2#v}"
+  for i in 0 1 2; do
+    x="${a[i]:-0}"; y="${b[i]:-0}"
+    x="${x%%[!0-9]*}"; y="${y%%[!0-9]*}"
+    x="${x:-0}"; y="${y:-0}"
+    [ "$((10#$x))" -gt "$((10#$y))" ] && return 0
+    [ "$((10#$x))" -lt "$((10#$y))" ] && return 1
+  done
+  return 0
 }
 
+# read_requirements <源码目录>：从源码读取所需的 Go 与 Node.js 版本
+read_requirements() {
+  local src="$1" v t
+  GO_REQUIRED="$GO_REQUIRED_DEFAULT"
+  NODE_REQUIRED="$NODE_REQUIRED_DEFAULT"
+  v="$(awk '$1 == "go" { print $2; exit }' "$src/go.mod" 2>/dev/null || true)"
+  t="$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2; exit }' "$src/go.mod" 2>/dev/null || true)"
+  if [ -n "$v" ]; then GO_REQUIRED="$v"; else echo "[WARN] 无法从 go.mod 读取 Go 版本要求，使用默认 $GO_REQUIRED_DEFAULT"; fi
+  if [ -n "$t" ] && version_ge "$t" "$GO_REQUIRED"; then GO_REQUIRED="$t"; fi
+  v="$(sed -n 's/.*"node"[[:space:]]*:[[:space:]]*">=[[:space:]]*\([0-9][0-9.]*\)".*/\1/p' "$src/frontend/package.json" 2>/dev/null | head -n1)"
+  if [ -n "$v" ]; then NODE_REQUIRED="$v"; else echo "[WARN] 无法从 package.json 读取 Node.js 版本要求，使用默认 $NODE_REQUIRED_DEFAULT"; fi
+}
+
+go_current() {
+  command -v go >/dev/null 2>&1 || return 1
+  go env GOVERSION 2>/dev/null | sed 's/^go//'
+}
+
+# use_go_toolchain：让本机 Go (1.21+) 通过 GOPROXY 下载并使用 go$GO_REQUIRED 工具链
+use_go_toolchain() {
+  local want="$GO_REQUIRED" v
+  case "$want" in *.*.*) ;; *) want="${want}.0" ;; esac
+  echo "[INFO] 尝试通过 GOPROXY ($(go env GOPROXY 2>/dev/null)) 获取 Go 工具链 go$want ..."
+  v="$(GOTOOLCHAIN="go$want" go env GOVERSION 2>/dev/null | sed 's/^go//')"
+  if [ -n "$v" ] && version_ge "$v" "$GO_REQUIRED"; then
+    export GOTOOLCHAIN="go$want"
+    echo "[INFO] 使用 Go 工具链 $v (GOTOOLCHAIN=$GOTOOLCHAIN)"
+    return 0
+  fi
+  echo "[WARN] 无法通过 GOPROXY 获取 Go 工具链 go$want"
+  return 1
+}
+
+# ensure_go：本机 Go 低于源码要求（或未安装）时，安装官方最新稳定版并校验 SHA256
 ensure_go() {
-  if go_version_ok; then return 0; fi
-  echo "[INFO] 未检测到满足要求的 Go (需 ${GO_MIN_MAJOR}.${GO_MIN_MINOR}+)，安装官方版本..."
-  local arch goarch ver tmp
+  local cur
+  cur="$(go_current || true)"
+  if [ -n "$cur" ] && version_ge "$cur" "$GO_REQUIRED"; then
+    echo "[OK] Go $cur (需 >= $GO_REQUIRED)"
+    return 0
+  fi
+  echo "[INFO] Go ${cur:-未安装} 不满足要求 (需 >= $GO_REQUIRED)，安装官方最新稳定版..."
+  local arch goarch base json ver file sum tmp ok=""
   arch="$(uname -m)"
   case "$arch" in
     x86_64|amd64) goarch="amd64" ;;
     aarch64|arm64) goarch="arm64" ;;
     armv6l|armv7l) goarch="armv6l" ;;
-    *) echo "[ERROR] 不支持的架构: $arch，请手动安装 Go ${GO_MIN_MAJOR}.${GO_MIN_MINOR}+"; exit 1 ;;
+    i386|i686) goarch="386" ;;
+    ppc64le) goarch="ppc64le" ;;
+    s390x) goarch="s390x" ;;
+    riscv64) goarch="riscv64" ;;
+    *) echo "[ERROR] 不支持的架构: $arch，请手动安装 Go $GO_REQUIRED+"; exit 1 ;;
   esac
-  ver="$(curl -fsSL 'https://go.dev/VERSION?m=text' 2>/dev/null | head -n1)"
-  [ -n "$ver" ] || ver="$GO_FALLBACK_VERSION"
-  echo "[INFO] 下载 https://go.dev/dl/${ver}.linux-${goarch}.tar.gz"
   tmp="$(mktemp -d)"
-  curl -fsSL "https://go.dev/dl/${ver}.linux-${goarch}.tar.gz" -o "$tmp/go.tar.gz"
+  for base in $GO_DL_BASES; do
+    json="$(curl -fsSL --max-time 30 "$base/?mode=json" 2>/dev/null | tr -d ' \t\r\n' || true)"
+    ver="$(echo "$json" | grep -o '"version":"go[0-9][0-9.]*"' | head -n1 | cut -d'"' -f4)"
+    [ -n "$ver" ] || { echo "[WARN] 无法从 $base 获取 Go 版本列表"; continue; }
+    if ! version_ge "${ver#go}" "$GO_REQUIRED"; then
+      echo "[WARN] $base 的最新稳定版 $ver 低于要求 $GO_REQUIRED，改为安装 go$GO_REQUIRED"
+      ver="go$GO_REQUIRED"
+    fi
+    file="${ver}.linux-${goarch}.tar.gz"
+    sum="$(echo "$json" | grep -o "\"filename\":\"${file}\"[^}]*" | grep -o '"sha256":"[0-9a-f]*"' | head -n1 | cut -d'"' -f4)"
+    echo "[INFO] 下载 $base/$file"
+    curl -fsSL "$base/$file" -o "$tmp/go.tar.gz" || { echo "[WARN] 下载失败: $base/$file"; continue; }
+    if [ -n "$sum" ] && command -v sha256sum >/dev/null 2>&1; then
+      echo "$sum  $tmp/go.tar.gz" | sha256sum -c - >/dev/null 2>&1 || { echo "[WARN] SHA256 校验失败: $file"; continue; }
+    else
+      echo "[WARN] 未能取得 $file 的 SHA256，跳过校验"
+    fi
+    ok=1
+    break
+  done
+  if [ -z "$ok" ]; then
+    rm -rf "$tmp"
+    # 兜底：Go 1.21+ 可通过 GOPROXY（如 goproxy.cn）获取指定版本的工具链
+    if [ -n "$cur" ] && version_ge "$cur" "1.21" && use_go_toolchain; then
+      return 0
+    fi
+    echo "[ERROR] 无法下载 Go，请手动安装 Go $GO_REQUIRED+ 后重试"
+    exit 1
+  fi
   rm -rf /usr/local/go
   tar -C /usr/local -xzf "$tmp/go.tar.gz"
   rm -rf "$tmp"
   export PATH="/usr/local/go/bin:$PATH"
+  hash -r
   if [ -d /etc/profile.d ] && [ ! -f /etc/profile.d/go.sh ]; then
     echo 'export PATH=/usr/local/go/bin:$PATH' > /etc/profile.d/go.sh
   fi
-  go_version_ok || { echo "[ERROR] Go 安装后仍不满足版本要求"; exit 1; }
-  echo "[INFO] 已安装 $(go version)"
+  cur="$(go_current || true)"
+  if [ -z "$cur" ] || ! version_ge "$cur" "$GO_REQUIRED"; then
+    echo "[ERROR] Go 安装后仍不满足版本要求 (当前 ${cur:-无}，需 >= $GO_REQUIRED)"
+    exit 1
+  fi
+  echo "[INFO] 已安装 Go $cur"
 }
 
-node_version_ok() {
-  command -v node >/dev/null 2>&1 || return 1
-  local v major minor
-  v="$(node -v 2>/dev/null | sed 's/^v//')"
-  major="$(echo "$v" | cut -d. -f1 | tr -cd '0-9')"
-  minor="$(echo "$v" | cut -d. -f2 | tr -cd '0-9')"
-  [ -n "$major" ] && [ -n "$minor" ] || return 1
-  # >=22.18.0
-  [ "$major" -eq 22 ] && [ "$minor" -ge 18 ] && return 0
-  [ "$major" -ge 23 ]
+node_current() {
+  command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 || return 1
+  node -v 2>/dev/null | sed 's/^v//'
 }
 
 node_ready() {
-  command -v npm >/dev/null 2>&1 && node_version_ok
+  local cur
+  cur="$(node_current)" && version_ge "$cur" "$NODE_REQUIRED"
 }
 
-# install_node_tarball installs the official Node.js LTS build from nodejs.org
-# into /usr/local/node, for distros whose packaged Node.js is too old.
+# node_install_major：要安装的 Node.js 大版本（不低于要求的大版本与 NODE_LTS_MAJOR 的偶数 LTS 版）
+node_install_major() {
+  local m="${NODE_REQUIRED%%.*}"
+  [ "$m" -ge "$NODE_LTS_MAJOR" ] 2>/dev/null || m="$NODE_LTS_MAJOR"
+  [ $((m % 2)) -eq 0 ] || m=$((m + 1))
+  echo "$m"
+}
+
+# install_node_tarball <大版本>：从 nodejs.org 安装官方二进制到 /usr/local/node（校验 SHA256）
 install_node_tarball() {
-  local arch narch file tmp base="https://nodejs.org/dist/latest-v${NODE_INSTALL_MAJOR}.x"
+  local major="$1" arch narch file tmp base
+  base="https://nodejs.org/dist/latest-v${major}.x"
   if [ -f /etc/alpine-release ]; then
     echo "[WARN] Alpine (musl) 无官方 Node.js 二进制，请通过 apk 安装满足要求的 nodejs/npm"
     return 1
@@ -135,11 +220,10 @@ install_node_tarball() {
     *) echo "[WARN] 不支持的架构: $arch"; return 1 ;;
   esac
   file="$(curl -fsSL "$base/SHASUMS256.txt" 2>/dev/null | awk '{print $2}' | grep -E "^node-v[0-9.]+-linux-${narch}\.tar\.gz$" | head -n1)"
-  [ -n "$file" ] || { echo "[WARN] 无法获取 Node.js ${NODE_INSTALL_MAJOR}.x 版本列表"; return 1; }
+  [ -n "$file" ] || { echo "[WARN] 无法获取 Node.js ${major}.x 版本列表"; return 1; }
   echo "[INFO] 下载 $base/$file"
   tmp="$(mktemp -d)"
   if ! curl -fsSL "$base/$file" -o "$tmp/node.tar.gz"; then rm -rf "$tmp"; return 1; fi
-  # 校验 SHA256，防止下载损坏或被篡改
   if command -v sha256sum >/dev/null 2>&1; then
     ( cd "$tmp" && curl -fsSL "$base/SHASUMS256.txt" | grep " ${file}\$" | sed "s| ${file}\$| node.tar.gz|" | sha256sum -c - >/dev/null ) \
       || { echo "[ERROR] Node.js 安装包校验失败"; rm -rf "$tmp"; return 1; }
@@ -149,57 +233,70 @@ install_node_tarball() {
   tar -C /usr/local/node --strip-components=1 -xzf "$tmp/node.tar.gz"
   rm -rf "$tmp"
   export PATH="/usr/local/node/bin:$PATH"
+  hash -r
   if [ -d /etc/profile.d ]; then
     echo 'export PATH=/usr/local/node/bin:$PATH' > /etc/profile.d/node.sh
   fi
 }
 
+# ensure_node：本机 Node.js 低于源码要求（或未安装）时安装/升级到对应 LTS
 ensure_node() {
-  if node_ready; then return 0; fi
-  echo "[INFO] 未检测到满足要求的 Node.js (需 ${NODE_REQUIRED_DESC})，开始安装 Node.js ${NODE_INSTALL_MAJOR} LTS..."
+  local cur major
+  cur="$(node_current || true)"
+  if node_ready; then
+    echo "[OK] Node.js $cur / npm $(npm -v) (需 >= $NODE_REQUIRED)"
+    return 0
+  fi
+  major="$(node_install_major)"
+  echo "[INFO] Node.js ${cur:-未安装} 不满足要求 (需 >= $NODE_REQUIRED)，安装/升级到 Node.js ${major} LTS..."
   case "$PKG_MGR" in
     apt-get)
-      curl -fsSL "https://deb.nodesource.com/setup_${NODE_INSTALL_MAJOR}.x" | bash - || true
+      curl -fsSL "https://deb.nodesource.com/setup_${major}.x" | bash - || true
       APT_UPDATED=0
       pkg_install nodejs || true ;;
     dnf|yum)
-      curl -fsSL "https://rpm.nodesource.com/setup_${NODE_INSTALL_MAJOR}.x" | bash - || true
+      curl -fsSL "https://rpm.nodesource.com/setup_${major}.x" | bash - || true
       pkg_install nodejs || true ;;
     *)
       pkg_install nodejs npm || true ;;
   esac
+  hash -r
   if ! node_ready; then
-    echo "[INFO] 系统包提供的 Node.js 不满足要求，改用 nodejs.org 官方二进制..."
-    install_node_tarball || true
+    echo "[INFO] 系统包提供的 Node.js 仍不满足要求，改用 nodejs.org 官方二进制..."
+    install_node_tarball "$major" || true
   fi
   if node_ready; then
-    echo "[INFO] 已安装 Node $(node -v) / npm $(npm -v)"
+    echo "[INFO] 已安装 Node.js $(node_current) / npm $(npm -v)"
   else
-    echo "[ERROR] 无法安装满足要求的 Node.js (需 ${NODE_REQUIRED_DESC})，请手动安装后重试"
+    echo "[ERROR] 无法安装满足要求的 Node.js (需 >= $NODE_REQUIRED)，请手动安装后重试"
     exit 1
   fi
 }
 
-ensure_deps() {
+ensure_base_tools() {
   command -v systemctl >/dev/null 2>&1 || { echo "[ERROR] 当前系统不支持 systemd，无法自动安装"; exit 1; }
   detect_pkg_mgr || echo "[WARN] 未找到受支持的包管理器，将尝试直接使用已有命令"
   ensure_cmd curl curl ca-certificates || { echo "[ERROR] 需要 curl，请手动安装"; exit 1; }
   ensure_cmd tar tar || true
   ensure_cmd git git || { echo "[ERROR] 需要 git，请手动安装"; exit 1; }
-  ensure_go
-  ensure_node
 }
 
-# build_and_install clones the repo into a temporary directory, builds the
+# build_and_install clones the repo into a temporary directory, checks/upgrades
+# the toolchains against what that source requires, builds the
 # frontend and the server, installs them, and finally removes the source tree.
 build_and_install() {
-  ensure_deps
+  ensure_base_tools
   echo "[INFO] 拉取最新代码并本地编译: $REPO_URL ($REPO_REF)"
   BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/yals-build.XXXXXX")"
   # 无论成功或失败，结束时都删除编译源码目录
   trap 'rm -rf "$BUILD_DIR"' EXIT
 
   git clone --depth 1 --branch "$REPO_REF" "$REPO_URL" "$BUILD_DIR"
+
+  echo "[INFO] 检查编译依赖（版本要求取自源码）..."
+  read_requirements "$BUILD_DIR"
+  ensure_go
+  ensure_node
 
   echo "[INFO] 构建前端 (vite)..."
   ( cd "$BUILD_DIR/frontend" && npm ci --no-audit --no-fund && npm run build )

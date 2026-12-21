@@ -319,10 +319,25 @@ Plugin tools (e.g. `mtr`, `iperf3`) must be installed on the agent host.
 
 The install scripts build from source on the target host (clone → compile →
 deploy → delete the source) and set up a systemd service. They auto-detect the
-package manager (apt/dnf/yum/pacman/apk/zypper) and install any missing
-dependencies — `git`, Go (1.25+, fetched from go.dev if absent/old), and, for the
-server, Node.js (22.18+; installs 22 LTS via NodeSource or the official
-nodejs.org build if absent/old). systemd is required.
+package manager (apt/dnf/yum/pacman/apk/zypper) and install `curl`, `tar` and
+`git` if missing.
+
+Toolchain versions are checked against the source being built, on every install
+**and every `update`**, so new requirements are picked up without editing the
+scripts:
+
+- **Go** — must satisfy the `go`/`toolchain` directive in `go.mod` (patch level
+  included). If it is missing or older, the latest stable release is installed
+  to `/usr/local/go` from go.dev (falling back to golang.google.cn), verified
+  against its SHA‑256. If neither is reachable and Go 1.21+ is present, the exact
+  toolchain is fetched through your `GOPROXY` instead.
+- **Node.js** (server only) — must satisfy `engines.node` in
+  `frontend/package.json` (currently 22.18+). If it is missing or older, the
+  matching LTS is installed via NodeSource (apt/dnf/yum), falling back to the
+  checksum-verified official build from nodejs.org in `/usr/local/node`.
+- **npm packages** — installed exactly from `package-lock.json` (`npm ci`).
+
+systemd is required.
 
 **Server** — pull and run the installer in one line:
 
